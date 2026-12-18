@@ -50,6 +50,11 @@ pub fn run_subcommand(args: &[String]) -> HudResult<Vec<String>> {
         return Ok(help_lines());
     };
     let rest = &args[1..];
+    if matches!(sub, "uninstall" | "doctor") && !rest.is_empty() {
+        return Err(HudError::Command(format!(
+            "{sub} does not accept arguments"
+        )));
+    }
 
     let home = detect_home_dir();
     let cfg_dir = resolve_config_dir(home.as_deref())
@@ -210,6 +215,17 @@ fn run_uninstall(cfg_dir: &Path) -> HudResult<Vec<String>> {
         ]);
     }
     let mut settings_map = read_optional_json_map(&settings_path)?;
+    let Some(current) = settings_map.get("statusLine") else {
+        return Ok(vec![
+            "No statusLine configured; nothing to uninstall.".to_owned(),
+        ]);
+    };
+    if !is_our_statusline(current) {
+        return Err(HudError::Command(
+            "refusing to uninstall a third-party statusLine; settings and backup left unchanged"
+                .to_owned(),
+        ));
+    }
     let backup_path = cfg_dir.join("agy-hud.backup.json");
 
     if backup_path.is_file() {
@@ -816,10 +832,40 @@ fn atomic_write_json(path: &Path, val: &Value) -> HudResult<()> {
 }
 
 fn is_our_statusline(val: &Value) -> bool {
-    val.as_object()
-        .and_then(|o| o.get("command"))
-        .and_then(Value::as_str)
-        .is_some_and(|cmd| cmd.contains("agy-hud"))
+    if val.get("type").is_some_and(|kind| kind != "command") {
+        return false;
+    }
+    let Some(cmd) = val.get("command").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    // Match the executable installed by run_install, including quoted paths with spaces.
+    // A wrapper mentioning agy-hud in its arguments or directory is a different command.
+    let executable = match cmd.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let Some(path) = cmd.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) else {
+                return false;
+            };
+            if path.contains(quote) {
+                return false;
+            }
+            path
+        }
+        _ if cmd.contains(char::is_whitespace)
+            || cmd.contains([';', '&', '|', '<', '>', '"', '\'']) =>
+        {
+            return false;
+        }
+        _ => cmd,
+    };
+    if executable.contains(['$', '`']) {
+        return false;
+    }
+    matches!(
+        Path::new(executable)
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("agy-hud" | "agy-hud.exe")
+    )
 }
 
 fn check_tool_available(program: &str) -> bool {

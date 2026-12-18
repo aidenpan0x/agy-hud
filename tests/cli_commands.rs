@@ -154,6 +154,86 @@ fn schema_covers_all_112_leaf_config_keys_and_filters() {
 }
 
 #[test]
+fn uninstall_rejects_arguments_before_restoring_a_backup() -> std::io::Result<()> {
+    let (root, home, cfg) = temp_sandbox("uninstall_args");
+    let settings = cfg.join("settings.json");
+    let backup = cfg.join("agy-hud.backup.json");
+    fs::write(&settings, r#"{"statusLine":{"command":"other"}}"#)?;
+    assert!(
+        run_bin(&["install", "--replace"], None, &home, &[])
+            .status
+            .success()
+    );
+    let installed = fs::read(&settings)?;
+    let saved = fs::read(&backup)?;
+    for arg in ["--dry-run", "unexpected"] {
+        let out = run_bin(&["uninstall", arg], None, &home, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("uninstall"));
+        assert_eq!(fs::read(&settings)?, installed);
+        assert_eq!(fs::read(&backup)?, saved);
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn uninstall_preserves_third_party_commands_and_stale_backups() -> std::io::Result<()> {
+    let (root, home, cfg) = temp_sandbox("uninstall_foreign");
+    let settings = cfg.join("settings.json");
+    let backup = cfg.join("agy-hud.backup.json");
+    for command in [
+        "third-party",
+        "/opt/agy-hud/other",
+        "agy-hud-wrapper",
+        "echo agy-hud",
+        "other&&/opt/agy-hud",
+        r#""other" "/opt/agy-hud""#,
+    ] {
+        let foreign =
+            serde_json::json!({"statusLine":{"type":"command", "command":command}}).to_string();
+        fs::write(&settings, &foreign)?;
+        assert_eq!(
+            run_bin(&["uninstall"], None, &home, &[]).status.code(),
+            Some(1)
+        );
+        assert_eq!(fs::read_to_string(&settings)?, foreign);
+        fs::write(&backup, r#"{"command":"older"}"#)?;
+        assert_eq!(
+            run_bin(&["uninstall"], None, &home, &[]).status.code(),
+            Some(1)
+        );
+        assert_eq!(fs::read_to_string(&settings)?, foreign);
+        assert_eq!(fs::read_to_string(&backup)?, r#"{"command":"older"}"#);
+        fs::remove_file(&backup)?;
+    }
+    fs::write(
+        &settings,
+        r#"{"statusLine":{"command":"\"/opt/My Tools/agy-hud\""},"theme":"dark"}"#,
+    )?;
+    assert!(run_bin(&["uninstall"], None, &home, &[]).status.success());
+    let cleaned = fs::read_to_string(&settings)?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&cleaned)?,
+        serde_json::json!({"theme":"dark"})
+    );
+    assert!(run_bin(&["uninstall"], None, &home, &[]).status.success());
+    assert_eq!(fs::read_to_string(&settings)?, cleaned);
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn doctor_rejects_unexpected_arguments() -> std::io::Result<()> {
+    let (root, home, _) = temp_sandbox("doctor_args");
+    for arg in ["--bad-option", "unexpected"] {
+        let out = run_bin(&["doctor", arg], None, &home, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("doctor"));
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn install_backup_migrate_and_uninstall_roundtrip() {
     let (root, home, cfg) = temp_sandbox("install_rt");
     let settings_path = cfg.join("settings.json");
@@ -336,6 +416,35 @@ fn doctor_outputs_valid_json_and_redacts_secrets() {
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preview_never_exports_usage_but_live_render_does() -> std::io::Result<()> {
+    let (root, home, cfg) = temp_sandbox("preview_snapshot");
+    let snapshot = root.join("usage.json");
+    let option = format!("display.externalUsageWritePath={}", snapshot.display());
+    let demo = run_bin(&["preview", "--set", &option], None, &home, &[]);
+    assert!(demo.status.success());
+    assert!(!snapshot.exists());
+
+    let config = serde_json::json!({"display":{"externalUsageWritePath":snapshot}});
+    fs::write(cfg.join("agy-hud.json"), config.to_string())?;
+    let state = r#"{"product":"antigravity","quota":{"gemini-5h":{"remaining_fraction":0.75,"reset_in_seconds":9000}}}"#;
+    assert!(
+        run_bin(&[], Some(state.as_bytes()), &home, &[])
+            .status
+            .success()
+    );
+    let live: Value = serde_json::from_slice(&fs::read(&snapshot)?)?;
+    assert_eq!(live["five_hour"]["used_percentage"].as_f64(), Some(25.0));
+
+    fs::write(&snapshot, "{}")?;
+    for args in [&["preview", "--state", state][..], &["preview", "--last"]] {
+        let out = run_bin(args, None, &home, &[]);
+        assert!(out.status.success());
+        assert_eq!(fs::read_to_string(&snapshot)?, "{}");
+    }
+    fs::remove_dir_all(root)
 }
 
 #[test]

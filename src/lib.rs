@@ -232,7 +232,6 @@ pub fn build_render_context(
 
     let raw_usage = get_usage_from_stdin(&stdin, now_ms);
     let usage_data = resolve_usage(&config, raw_usage, now_ms);
-    maybe_write_external_usage_snapshot(&config, usage_data.as_ref(), now_ms);
 
     let seven_day_reset = usage_data.as_ref().and_then(|u| u.seven_day_reset_at_ms);
     let cost_totals = if config.display.show_daily_cost || config.display.show_weekly_cost {
@@ -397,6 +396,8 @@ pub fn execute_statusline_input(raw_stdin: &str, extra_cmd: Option<&str>) -> Vec
         extra_cmd,
         now_ms,
     );
+    // Only live status-line invocations may publish usage. Preview also builds a context.
+    maybe_write_external_usage_snapshot(&ctx.config, ctx.usage_data.as_ref(), now_ms);
     let mut lines = render_hud(&ctx, detected_width, now_ms);
     if let Some(prob) = format_problem_line(&loaded.problems) {
         lines.push(prob);
