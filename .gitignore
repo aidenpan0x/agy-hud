@@ -5,6 +5,7 @@
 /docs/
 /doc/
 *.md
+!/README.md
 !skills/
 !skills/**/
 !skills/**/SKILL.md
