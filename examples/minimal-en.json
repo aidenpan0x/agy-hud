@@ -1,0 +1,16 @@
+{
+  "language": "en",
+  "lineLayout": "expanded",
+  "pathLevels": 1,
+  "gitStatus": {
+    "enabled": true,
+    "showDirty": true
+  },
+  "display": {
+    "showModel": true,
+    "showProject": true,
+    "showContextBar": true,
+    "showUsage": true,
+    "usagePace": true
+  }
+}

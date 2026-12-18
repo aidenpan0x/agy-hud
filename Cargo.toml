@@ -1,0 +1,27 @@
+[package]
+name = "agy-hud"
+version = "0.1.0"
+edition = "2024"
+description = "High-performance real-time status line HUD for Google Antigravity CLI (agy), ported from claude-hud"
+license = "MIT"
+
+[lib]
+name = "agy_hud"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-hud"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+unicode-segmentation = "1.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1

@@ -1,0 +1,72 @@
+# Build artifacts
+/target/
+
+# Documentation & internal notes (preserve native plugin skill manifest)
+/docs/
+/doc/
+*.md
+!skills/
+!skills/**/
+!skills/**/SKILL.md
+
+# Secrets, credentials & environment variables
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+id_rsa*
+id_ed25519*
+secrets.*
+*secret*.json
+*secret*.toml
+*secret*.yaml
+*secret*.yml
+*secret*.txt
+*credentials*
+*.token
+*token*.json
+auth.json
+.claude.json
+.mcp.json
+
+# Local HUD configs, runtime state, ledgers & transcripts
+/data/
+/agy-hud-data/
+agy-hud.json
+.agy-hud.json
+claude-hud.json
+.claude-hud.json
+*.undo.json
+*.backup.json
+heartbeat.json
+cost-ledger.json
+speed-*.json
+/transcript-cache/
+*.jsonl
+
+# Agent, CodeGraph & IDE local directories
+/.codegraph/
+/.gemini/
+/.claude/
+/.agents/
+/_agents/
+/_agent/
+/.idea/
+/.vscode/
+*.iml
+
+# OS & editor temporary files
+.DS_Store
+*.swp
+*.swo
+*~
+*.bak
+*.tmp
+*.log
+
