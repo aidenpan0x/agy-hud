@@ -144,7 +144,7 @@ fn context_thresholds_token_breakdown_and_other_window() {
         "missing cache breakdown in {plain}"
     );
 
-    // 2. other_window detection: 84k live tokens reported as 42% on a 1,000,000 window -> omit /1M
+    // Preserve the host percentage while showing the full advertised capacity.
     let mut ctx2 = base_ctx();
     ctx2.config.display.context_value = ContextValueMode::Both;
     if let Some(cw) = &mut ctx2.stdin.context_window {
@@ -153,11 +153,7 @@ fn context_thresholds_token_breakdown_and_other_window() {
     }
     let lines2 = render_hud(&ctx2, Some(140), FIXED_NOW_MS);
     let plain2 = strip_ansi(&lines2[1]);
-    assert!(
-        plain2.contains("42% (84k)"),
-        "expected 42% (84k) without misleading /1M in {plain2}"
-    );
-    assert!(!plain2.contains("1000k") && !plain2.contains("1.0M"));
+    assert!(plain2.contains("42% (84k/1.0M)"), "{plain2}");
 }
 
 #[test]
@@ -213,7 +209,7 @@ fn usage_limit_reached_weekly_pace_alert_and_scoped_buckets() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        lim_plain.contains("Limit reached"),
+        lim_plain.contains("100%") && lim_plain.contains("Limit reached"),
         "100% must show Limit reached: {lim_plain}"
     );
 }
@@ -384,6 +380,7 @@ fn activity_lines_environment_tools_skills_mcp_agents_todos() {
     ctx.cost_totals = Some(CostTotals {
         today_usd: 1.80,
         week_usd: Some(9.50),
+        ..Default::default()
     });
     ctx.output_speed = Some(52.4);
     ctx.auth_info = Some(AuthInfo {
@@ -529,6 +526,35 @@ fn activity_lines_environment_tools_skills_mcp_agents_todos() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(all.contains("AGY v1.6.2"), "missing AGY version: {all}");
+    assert!(
+        all.lines().any(|line| line.starts_with("~lib.rs(+42 -7)")),
+        "{all}"
+    );
+    assert!(
+        all.contains("✓ Skills (2):") && all.contains("✓ MCPs (2):"),
+        "{all}"
+    );
+    ctx.config.display.tools_max_visible = 1;
+    ctx.config.language = Language::ZhHans;
+    ctx.transcript.derived_cache_hit_ratio = Some(0.994);
+    ctx.stdin.context_window = None;
+    ctx.config.display.show_prompt_cache = true;
+    ctx.config.element_order.push(HudElement::SessionTime);
+    ctx.config.element_order.push(HudElement::PromptCache);
+    ctx.config.element_order.push(HudElement::CacheHitRate);
+    ctx.transcript.session_start_ms = Some(FIXED_NOW_MS - 600_000);
+    ctx.transcript.last_assistant_response_ms = Some(FIXED_NOW_MS - 400_000);
+    let zh = strip_ansi(&render_hud(&ctx, Some(240), FIXED_NOW_MS).join("\n"));
+    for part in [
+        "+1 more",
+        "开始: 2025-",
+        "上次回复:",
+        "输出: 52.4 tok/s",
+        "缓存 ⏱ 已过期",
+        "99.4%",
+    ] {
+        assert!(zh.contains(part), "missing {part} in {zh}");
+    }
     assert!(all.contains("$0.42"), "missing session cost: {all}");
     assert!(all.contains("Today $1.80"), "missing daily cost: {all}");
     assert!(
@@ -729,7 +755,7 @@ fn live_agy_fresh_session_zero_context_and_legacy_config_compat() {
     );
     assert!(!def_l1.contains("--"));
 
-    // 2. User's normalized legacy config: deduplicates `(High)` -> `[Gemini 4 Carbon ◑ high]`, shows `0% (0/1M)`, and shows `mode: accept-edits │ sandbox`
+    // 2. Legacy config preserves the full window and deduplicates the model effort.
     let mut user_ctx = default_ctx;
     user_ctx.config = loaded_cfg.config;
     let user_lines = render_hud(&user_ctx, Some(200), FIXED_NOW_MS);
@@ -742,7 +768,7 @@ fn live_agy_fresh_session_zero_context_and_legacy_config_compat() {
         user_plain.contains("[Gemini 4 Carbon ◑ high]"),
         "got:\n{user_plain}"
     );
-    assert!(user_plain.contains("0% (0/1M)"), "got:\n{user_plain}");
+    assert!(user_plain.contains("0% (0/1.0M)"), "got:\n{user_plain}");
     assert!(
         user_plain.contains("mode: accept-edits") && user_plain.contains("sandbox"),
         "got:\n{user_plain}"

@@ -32,6 +32,8 @@ pub struct StdinData {
     pub cycle_mode: Option<String>,
     #[serde(default)]
     pub plan_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     #[serde(default)]
     pub tool_confirmation_pending: Option<bool>,
     #[serde(default)]
@@ -327,6 +329,8 @@ pub struct TranscriptData {
     pub advisor_model: Option<String>,
     pub custom_title: Option<String>,
     pub session_tokens: Option<SessionTokenUsage>,
+    /// Keep model attribution across transcript checkpoints, including effort switches.
+    pub agy_tokens_by_day: BTreeMap<String, BTreeMap<String, SessionTokenUsage>>,
     pub last_turn_tokens: Option<SessionTokenUsage>,
     pub context_tokens: Option<u64>,
     pub compaction_count: usize,
@@ -463,6 +467,8 @@ pub struct ConfigCounts {
 pub struct CostTotals {
     pub today_usd: f64,
     pub week_usd: Option<f64>,
+    pub today_estimated: bool,
+    pub week_estimated: bool,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -394,6 +394,7 @@ pub struct DisplayConfig {
     pub context_value: ContextValueMode,
     pub show_config_counts: bool,
     pub show_cost: bool,
+    pub estimate_cost: bool,
     pub show_routed_cost: bool,
     pub show_daily_cost: bool,
     pub show_weekly_cost: bool,
@@ -477,6 +478,7 @@ impl Default for DisplayConfig {
             context_value: ContextValueMode::Percent,
             show_config_counts: false,
             show_cost: false,
+            estimate_cost: false,
             show_routed_cost: false,
             show_daily_cost: false,
             show_weekly_cost: false,
@@ -1091,6 +1093,7 @@ fn is_boolean_key(key: &str) -> bool {
             | "display.showContextBar"
             | "display.showConfigCounts"
             | "display.showCost"
+            | "display.estimateCost"
             | "display.showRoutedCost"
             | "display.showDailyCost"
             | "display.showWeeklyCost"

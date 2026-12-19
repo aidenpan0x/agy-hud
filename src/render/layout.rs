@@ -13,7 +13,8 @@ use crate::render::meters::{
     render_session_time_element, render_session_tokens_element, render_usage_elements,
 };
 use crate::render::project::{
-    render_added_dirs_line, render_compactions_segment, render_cost_segment, render_project_line,
+    render_added_dirs_line, render_compactions_segment, render_cost_segment, render_file_details,
+    render_project_line,
 };
 use crate::types::RenderContext;
 
@@ -47,6 +48,19 @@ pub fn render_expanded(ctx: &RenderContext, width: Option<usize>, now_ms: i64) -
     let mut rows: Vec<(bool, Vec<ElementSlot>)> = Vec::new();
     while !slots.is_empty() {
         let cur_elem = slots[0].element;
+        if cur_elem == HudElement::Project
+            && let Some(details) = render_file_details(ctx)
+        {
+            rows.push((false, vec![slots.remove(0)]));
+            rows.push((
+                false,
+                vec![ElementSlot {
+                    element: HudElement::Project,
+                    items: vec![RenderedElement::plain(details)],
+                }],
+            ));
+            continue;
+        }
         if let Some(group) = ctx
             .config
             .display

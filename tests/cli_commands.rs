@@ -125,7 +125,7 @@ fn statusline_pipe_never_returns_nonzero_exit_code() {
 }
 
 #[test]
-fn schema_covers_all_112_leaf_config_keys_and_filters() {
+fn schema_covers_all_leaf_config_keys_and_filters() {
     let default_json = serde_json::to_value(HudConfig::default()).unwrap_or(Value::Null);
     let mut struct_keys = BTreeSet::new();
     collect_config_leaf_keys("", &default_json, &mut struct_keys);
@@ -133,8 +133,8 @@ fn schema_covers_all_112_leaf_config_keys_and_filters() {
     let schema_keys: BTreeSet<String> = SCHEMA_ENTRIES.iter().map(|e| e.key.to_owned()).collect();
     assert_eq!(
         SCHEMA_ENTRIES.len(),
-        112,
-        "expected exact 112 schema entries"
+        struct_keys.len(),
+        "each key must have exactly one schema entry"
     );
     assert_eq!(
         struct_keys, schema_keys,
@@ -218,6 +218,77 @@ fn uninstall_preserves_third_party_commands_and_stale_backups() -> std::io::Resu
     );
     assert!(run_bin(&["uninstall"], None, &home, &[]).status.success());
     assert_eq!(fs::read_to_string(&settings)?, cleaned);
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn full_hud_estimates_mixed_models_and_reconciles_native_cost() -> std::io::Result<()> {
+    let (root, home, cfg) = temp_sandbox("full_hud");
+    let log = root.join("transcript.jsonl");
+    fs::write(
+        &log,
+        concat!(
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":100000,"cache_read_tokens":500000,"output_tokens":25000}"#,
+            "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","input_tokens":100000,"output_tokens":20000}"#,
+            "\n"
+        ),
+    )?;
+    fs::copy("examples/full-zh-hans.json", cfg.join("agy-hud.json"))?;
+    let mut state = serde_json::json!({
+        "conversation_id":"test-id","product":"antigravity","plan_tier":"Gemini Enterprise Plus",
+        "email":"long-account@example.org","cost":null,"quota":null,"transcript_path":log,
+        "cwd":"/some/absolute/path/to/repo","workspace":{"project_dir":"/some/absolute/path"},
+        "model":{"id":"gemini-4-carbon-high"}
+    });
+    let render = |input: &Value| {
+        let out = run_bin(&[], Some(input.to_string().as_bytes()), &home, &[]);
+        assert!(out.status.success());
+        strip_ansi(&String::from_utf8_lossy(&out.stdout))
+    };
+    for _ in 0..2 {
+        let hud = render(&state);
+        for part in [
+            "Gemini Enterprise Plus · long-account@example.org",
+            "/some/absolute/path/to/repo",
+            "用量 —",
+            "费用 ~$1.60",
+            "今日 ~$1.60",
+            "本周 ~$1.60",
+        ] {
+            assert!(hud.contains(part), "missing {part} in {hud}");
+        }
+    }
+    state["cost"] = serde_json::json!({"total_cost_usd":0.7});
+    let hud = render(&state);
+    assert!(
+        hud.contains("费用 $0.70") && hud.contains("今日 $0.70") && hud.contains("本周 $0.70"),
+        "{hud}"
+    );
+    assert!(!hud.contains("~$"));
+    fs::write(
+        &log,
+        r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"unknown","input_tokens":99000}"#,
+    )?;
+    state["cost"] = Value::Null;
+    state["conversation_id"] = Value::from("unknown-session");
+    let unknown = render(&state);
+    assert!(
+        !unknown.contains("~$") && unknown.contains("今日 $0.70"),
+        "{unknown}"
+    );
+    fs::write(
+        &log,
+        r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2020-01-01T00:00:00Z","model":"gemini-4-carbon-medium","input_tokens":1000000}"#,
+    )?;
+    state["conversation_id"] = Value::from("old-session");
+    let historic = render(&state);
+    assert!(
+        historic.contains("费用 ~$4.00")
+            && historic.contains("今日 $0.70")
+            && historic.contains("本周 $0.70"),
+        "{historic}"
+    );
     fs::remove_dir_all(root)
 }
 

@@ -74,7 +74,8 @@ pub fn render_environment_element(ctx: &RenderContext) -> Option<RenderedElement
             .and_then(|s| stdin_text(s.name.as_deref(), 24))
         {
             parts.push(paint(&colors.label, &format!("style: {style}")));
-        } else if let Some(mode) = stdin_text(ctx.stdin.cycle_mode.as_deref(), 24) {
+        }
+        if let Some(mode) = stdin_text(ctx.stdin.cycle_mode.as_deref(), 24) {
             parts.push(paint(&colors.label, &format!("mode: {mode}")));
         }
         if let Some(perm) = stdin_text(ctx.stdin.tool_permission.as_deref(), 28) {
@@ -158,6 +159,13 @@ pub fn render_tools_element(ctx: &RenderContext) -> Option<RenderedElement> {
         }
     }
 
+    let total = groups.len()
+        + ctx
+            .transcript
+            .tools
+            .iter()
+            .filter(|t| t.status == ToolStatus::Running)
+            .count();
     let green = HudColorValue::Named(HudColorName::Green);
     for (name, status, count) in groups {
         if items.len() >= max_vis {
@@ -179,6 +187,12 @@ pub fn render_tools_element(ctx: &RenderContext) -> Option<RenderedElement> {
         }
     }
 
+    if total > items.len() {
+        items.push(paint(
+            &colors.label,
+            &format!("+{} more", total - items.len()),
+        ));
+    }
     (!items.is_empty()).then(|| RenderedElement::plain(items.join(" │ ")))
 }
 
@@ -191,7 +205,7 @@ fn format_tool_name(raw: &str, max_len: usize) -> String {
     }
 }
 
-/// Render `Skills` activity line (`★ skill-a, skill-b (+N)`).
+/// Render the count before applying the visible skills limit.
 #[must_use]
 pub fn render_skills_element(ctx: &RenderContext) -> Option<RenderedElement> {
     let d = &ctx.config.display;
@@ -208,14 +222,14 @@ pub fn render_skills_element(ctx: &RenderContext) -> Option<RenderedElement> {
         .take(max_vis)
         .map(|s| sanitize_display_text(s))
         .collect();
-    let mut text = format!("★ {}", shown.join(", "));
+    let mut text = format!("✓ Skills ({total}): {}", shown.join(", "));
     if total > max_vis {
-        text.push_str(&format!(" (+{})", total - max_vis));
+        text.push_str(&format!(" │ +{} more", total - max_vis));
     }
     Some(RenderedElement::plain(paint(&colors.model, &text)))
 }
 
-/// Render `Mcp` activity line (`⚡ codegraph, ⚠ broken-srv`).
+/// Keep per-server errors visible alongside the server count.
 #[must_use]
 pub fn render_mcp_element(ctx: &RenderContext) -> Option<RenderedElement> {
     if !ctx.config.display.show_mcp || ctx.transcript.mcp_servers.is_empty() {
@@ -228,10 +242,14 @@ pub fn render_mcp_element(ctx: &RenderContext) -> Option<RenderedElement> {
         if ctx.transcript.mcp_errors.iter().any(|e| e == srv) {
             rendered.push(paint(&colors.critical, &format!("⚠ {clean}")));
         } else {
-            rendered.push(paint(&colors.label, &format!("⚡ {clean}")));
+            rendered.push(paint(&colors.label, &clean));
         }
     }
-    (!rendered.is_empty()).then(|| RenderedElement::plain(rendered.join(", ")))
+    Some(RenderedElement::plain(format!(
+        "✓ MCPs ({}): {}",
+        rendered.len(),
+        rendered.join(", ")
+    )))
 }
 
 /// Render `Agents` subagent activity line (`◉ Role [model ◕] (8s)`).

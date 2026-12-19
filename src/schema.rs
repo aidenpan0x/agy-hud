@@ -185,6 +185,12 @@ pub const SCHEMA_ENTRIES: &[SchemaEntry] = &[
         free_text: false,
     },
     SchemaEntry {
+        key: "display.estimateCost",
+        value_type: "true | false",
+        description: "Estimate missing Gemini API costs from transcript tokens (~USD) and include them in enabled totals",
+        free_text: false,
+    },
+    SchemaEntry {
         key: "display.showRoutedCost",
         value_type: "true | false",
         description: "Also show cost for Bedrock and Vertex cloud-routed sessions",

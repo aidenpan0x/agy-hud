@@ -61,27 +61,28 @@ pub fn render_context_element(
         &colors.context
     };
 
+    let capacity = if usage.size >= 1_000_000 {
+        format!("{:.1}M", usage.size as f64 / 1_000_000.0)
+    } else {
+        format_tokens_short(usage.size)
+    };
     let val_str = match d.context_value {
         ContextValueMode::Percent => format!("{}%", usage.percent),
         ContextValueMode::Remaining => format!("{}% left", 100u8.saturating_sub(usage.percent)),
         ContextValueMode::Tokens => {
-            if usage.size > 0 && !usage.other_window {
-                format!(
-                    "{}/{}",
-                    format_tokens_short(usage.tokens),
-                    format_tokens_short(usage.size)
-                )
+            if usage.size > 0 {
+                format!("{}/{}", format_tokens_short(usage.tokens), capacity)
             } else {
                 format_tokens_short(usage.tokens)
             }
         }
         ContextValueMode::Both => {
-            if usage.size > 0 && !usage.other_window {
+            if usage.size > 0 {
                 format!(
                     "{}% ({}/{})",
                     usage.percent,
                     format_tokens_short(usage.tokens),
-                    format_tokens_short(usage.size)
+                    capacity
                 )
             } else {
                 format!("{}% ({})", usage.percent, format_tokens_short(usage.tokens))
@@ -182,6 +183,13 @@ pub fn render_usage_elements(
         return Vec::new();
     }
     let Some(usage) = &ctx.usage_data else {
+        if d.show_model_scoped_usage && crate::stdin::is_antigravity_payload(&ctx.stdin) {
+            let label = t(ctx.config.language, MessageKey::LabelUsage);
+            return vec![RenderedElement::plain(paint(
+                &ctx.config.colors.label,
+                &format!("{label} —"),
+            ))];
+        }
         return Vec::new();
     };
 
@@ -212,7 +220,7 @@ pub fn render_usage_elements(
             cells,
             now_ms,
         );
-        if d.usage_bar_enabled && !d.usage_compact && pct < 100 {
+        if d.usage_bar_enabled && !d.usage_compact {
             elements.push(RenderedElement::metered(lbl, rest, &colors.label));
         } else {
             elements.push(RenderedElement::plain(format!(
@@ -229,7 +237,15 @@ pub fn render_usage_elements(
             || paces.seven_day.is_some_and(UsagePace::is_alert)
             || pct7 >= 100;
         if show_weekly {
-            let lbl = t(lang, MessageKey::LabelWeekly).to_owned();
+            let lbl = if usage.five_hour.is_none() {
+                format!(
+                    "{} {}",
+                    t(lang, MessageKey::LabelUsage),
+                    t(lang, MessageKey::LabelWeekly)
+                )
+            } else {
+                t(lang, MessageKey::LabelWeekly).to_owned()
+            };
             let rest = format_quota_window_body(
                 ctx,
                 pct7,
@@ -239,7 +255,7 @@ pub fn render_usage_elements(
                 cells,
                 now_ms,
             );
-            if d.usage_bar_enabled && !d.usage_compact && pct7 < 100 {
+            if d.usage_bar_enabled && !d.usage_compact {
                 elements.push(RenderedElement::metered(lbl, rest, &colors.label));
             } else {
                 elements.push(RenderedElement::plain(format!(
@@ -356,14 +372,6 @@ fn format_quota_window_body(
         .and_then(|r| format_reset_clause(ctx, r, window_ms, now_ms))
         .map(|s| paint(&colors.label, &format!("({s})")));
 
-    if pct >= 100 {
-        let reached = paint(&colors.critical, t(lang, MessageKey::StatusLimitReached));
-        return match reset_suffix {
-            Some(suf) => format!("{reached} {suf}"),
-            None => reached,
-        };
-    }
-
     let arrow = if pace.is_some_and(UsagePace::is_alert) {
         "▲"
     } else {
@@ -379,6 +387,12 @@ fn format_quota_window_body(
         parts.push(render_progress_bar(pct, cells, col, colors));
     }
     parts.push(paint(col, &val_text));
+    if pct >= 100 {
+        parts.push(paint(
+            &colors.critical,
+            t(lang, MessageKey::StatusLimitReached),
+        ));
+    }
     if !d.usage_compact
         && let Some(suf) = reset_suffix
     {
@@ -493,7 +507,7 @@ pub fn render_prompt_cache_element(ctx: &RenderContext, now_ms: i64) -> Option<R
         return None;
     }
     let lang = ctx.config.language;
-    let lbl = t(lang, MessageKey::LabelPromptCache);
+    let lbl = &format!("{} ⏱", t(lang, MessageKey::LabelPromptCache));
     let colors = &ctx.config.colors;
 
     let expires_ms = ctx
@@ -579,12 +593,12 @@ pub fn render_cache_hit_rate_element(ctx: &RenderContext) -> Option<RenderedElem
         })
         .or(ctx.transcript.derived_cache_hit_ratio)?;
 
-    let pct = (ratio.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let pct = ratio.clamp(0.0, 1.0) * 100.0;
     let lbl = t(ctx.config.language, MessageKey::LabelCacheHitRate);
     Some(RenderedElement::plain(format!(
         "{} {}",
         paint(&ctx.config.colors.label, lbl),
-        paint(&ctx.config.colors.context, &format!("{pct}%"))
+        paint(&ctx.config.colors.context, &format!("{pct:.1}%"))
     )))
 }
 
@@ -606,10 +620,10 @@ pub fn render_memory_element(ctx: &RenderContext, width: Option<usize>) -> Optio
     };
     let bar = render_progress_bar(mem.used_percent, bar_cells(width), col, colors);
     let detail = format!(
-        "{}% ({} / {})",
-        mem.used_percent,
+        "{} / {} ({}%)",
         format_bytes(mem.used_bytes),
-        format_bytes(mem.total_bytes)
+        format_bytes(mem.total_bytes),
+        mem.used_percent
     );
     Some(RenderedElement::metered(
         lbl,
@@ -693,10 +707,14 @@ pub fn render_session_time_element(ctx: &RenderContext, now_ms: i64) -> Option<R
     if d.show_session_start_date
         && let Some(start_ms) = ctx.transcript.session_start_ms
     {
-        let clk = format_wall_clock(start_ms, d.hour_cycle, d.show_clock_seconds);
+        let clk = Local
+            .timestamp_millis_opt(start_ms)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "—".to_owned());
         parts.push(paint(
             &colors.label,
-            &format!("{} {clk}", t(lang, MessageKey::LabelSessionStarted)),
+            &format!("{}: {clk}", t(lang, MessageKey::LabelSessionStarted)),
         ));
     }
 
@@ -714,7 +732,7 @@ pub fn render_session_time_element(ctx: &RenderContext, now_ms: i64) -> Option<R
         };
         parts.push(paint(
             &colors.label,
-            &format!("{} {rel}", t(lang, MessageKey::LabelLastReply)),
+            &format!("{}: {rel}", t(lang, MessageKey::LabelLastReply)),
         ));
     }
 
