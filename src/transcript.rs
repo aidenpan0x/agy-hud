@@ -302,6 +302,24 @@ fn process_agy_record(
             .unwrap_or(0);
 
         if in_tok > 0 || out_tok > 0 || cache_read > 0 || cache_create > 0 {
+            let model = record
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let day = created_ms
+                .map(crate::metrics::local_date_key)
+                .unwrap_or_default();
+            let usage = data
+                .agy_tokens_by_day
+                .entry(day)
+                .or_default()
+                .entry(model.to_owned())
+                .or_default();
+            usage.input_tokens = usage.input_tokens.saturating_add(in_tok);
+            usage.output_tokens = usage.output_tokens.saturating_add(out_tok);
+            usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(cache_read);
+            usage.cache_creation_tokens = usage.cache_creation_tokens.saturating_add(cache_create);
             tok.has_any_tokens = true;
             tok.has_turn_tokens = true;
             tok.session_tokens.input_tokens =

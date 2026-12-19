@@ -239,6 +239,85 @@ pub fn get_native_cost_usd(stdin: &StdinData, allow_routed_cost: bool) -> Option
     (val.is_finite() && val >= 0.0).then_some(val)
 }
 
+#[derive(Default)]
+pub(crate) struct SessionCost {
+    pub usd: f64,
+    pub estimated: bool,
+    daily: BTreeMap<String, f64>,
+}
+
+impl SessionCost {
+    fn before(&self, day: &str) -> f64 {
+        // Undated records follow the ledger's first-observation rule.
+        self.daily
+            .iter()
+            .filter(|(date, _)| !date.is_empty() && date.as_str() < day)
+            .map(|(_, amount)| amount)
+            .sum()
+    }
+}
+
+// Global standard USD per million tokens, 2026-12-19.
+// https://cloud.google.com/model-garden/pricing
+fn gemini_rates(model: &str) -> Option<(f64, f64, f64, f64)> {
+    let normalized = model
+        .trim()
+        .to_ascii_lowercase()
+        .replace(" (", "-")
+        .replace([' ', '_'], "-");
+    let id = normalized.trim_end_matches(')').strip_prefix("gemini-4-")?;
+    let (family, effort) = id.split_once('-').unwrap_or((id, ""));
+    if !matches!(effort, "" | "minimal" | "low" | "medium" | "high" | "xhigh") {
+        return None;
+    }
+    // Uncached input, cache reads, output, cache creation.
+    match family {
+        "carbon" | "argon" => Some((4.0, 0.20, 20.0, 4.0)),
+        "neon" => Some((3.0, 0.15, 15.0, 3.75)),
+        "hydrogen" => Some((1.5, 0.075, 7.5, 1.875)),
+        _ => None,
+    }
+}
+
+pub(crate) fn session_cost(
+    stdin: &StdinData,
+    transcript: &TranscriptData,
+    d: &DisplayConfig,
+) -> Option<SessionCost> {
+    if let Some(usd) = get_native_cost_usd(stdin, d.show_routed_cost) {
+        return Some(SessionCost {
+            usd,
+            ..Default::default()
+        });
+    }
+    if !d.estimate_cost
+        || stdin.cost.is_some()
+        || transcript.agy_tokens_by_day.is_empty()
+        || (!d.show_routed_cost && is_routed_cloud_model(stdin))
+    {
+        return None;
+    }
+    let mut daily = BTreeMap::new();
+    for (date, models) in &transcript.agy_tokens_by_day {
+        let mut usd = 0.0;
+        for (model, usage) in models {
+            // Refuse partial totals if a turn cannot be priced.
+            let (input, cached, output, creation) = gemini_rates(model)?;
+            usd += (usage.input_tokens as f64 * input
+                + usage.cache_read_tokens as f64 * cached
+                + usage.output_tokens as f64 * output
+                + usage.cache_creation_tokens as f64 * creation)
+                / 1_000_000.0;
+        }
+        daily.insert(date.clone(), usd);
+    }
+    Some(SessionCost {
+        usd: daily.values().sum(),
+        estimated: true,
+        daily,
+    })
+}
+
 pub fn format_usd(amount: f64) -> String {
     let safe = if amount.is_finite() && amount >= 0.0 {
         amount
@@ -260,6 +339,8 @@ const LOCK_WAIT_MS: u64 = 150;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LedgerSession {
+    #[serde(default)]
+    estimated: bool,
     baseline: f64,
     #[serde(rename = "weekBaseline")]
     week_baseline: f64,
@@ -269,6 +350,8 @@ struct LedgerSession {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WeekBucket {
+    #[serde(default)]
+    estimated: bool,
     start: i64,
     carry: f64,
 }
@@ -290,24 +373,48 @@ pub fn get_cost_totals(
     data_dir: &Path,
     now_ms: i64,
 ) -> Option<CostTotals> {
+    let cost = get_native_cost_usd(stdin, allow_routed_cost).map(|usd| SessionCost {
+        usd,
+        ..Default::default()
+    });
+    record_cost_totals(
+        stdin,
+        cost,
+        seven_day_reset_at_ms,
+        weekly_period,
+        data_dir,
+        now_ms,
+    )
+}
+
+pub(crate) fn record_cost_totals(
+    stdin: &StdinData,
+    session: Option<SessionCost>,
+    seven_day_reset_at_ms: Option<i64>,
+    weekly_period: WeeklyCostPeriod,
+    data_dir: &Path,
+    now_ms: i64,
+) -> Option<CostTotals> {
     let ledger_path = data_dir.join("cost-ledger.json");
     let has_session_id = non_empty_session_id(stdin).is_some();
     if !has_session_id && !ledger_path.exists() {
-        let cost = get_native_cost_usd(stdin, allow_routed_cost)?;
+        let cost = session?;
         let window_start = match weekly_period_weekday(weekly_period) {
             Some(wd) => calendar_week_start_ms(now_ms, wd),
             None => seven_day_reset_at_ms.map(|r| r.saturating_sub(SEVEN_DAY_WINDOW_MS)),
         };
         return Some(CostTotals {
-            today_usd: cost,
-            week_usd: window_start.map(|_| cost),
+            today_usd: cost.usd - cost.before(&local_date_key(now_ms)),
+            week_usd: window_start.map(|start| cost.usd - cost.before(&local_date_key(start))),
+            today_estimated: cost.estimated,
+            week_estimated: cost.estimated,
         });
     }
     with_file_lock(&ledger_path, || {
         update_cost_ledger(
             &ledger_path,
             stdin,
-            allow_routed_cost,
+            session,
             seven_day_reset_at_ms,
             weekly_period,
             now_ms,
@@ -371,7 +478,7 @@ fn with_file_lock<T, F: FnOnce() -> T>(target: &Path, op: F) -> T {
 fn update_cost_ledger(
     ledger_path: &Path,
     stdin: &StdinData,
-    allow_routed_cost: bool,
+    session: Option<SessionCost>,
     seven_day_reset_at_ms: Option<i64>,
     weekly_period: WeeklyCostPeriod,
     now_ms: i64,
@@ -385,12 +492,13 @@ fn update_cost_ledger(
         date: today.clone(),
         sessions: BTreeMap::new(),
         week: WeekBucket {
+            estimated: false,
             start: now_ms,
             carry: 0.0,
         },
     });
 
-    // Evict sessions idle > 24h while retaining their weekly delta in `week.carry`.
+    // Retain the weekly delta of evicted sessions.
     let mut expired_ids = Vec::new();
     for (id, s) in &ledger.sessions {
         if now_ms.saturating_sub(s.ts) > SESSION_MAX_AGE_MS {
@@ -400,6 +508,7 @@ fn update_cost_ledger(
     for id in expired_ids {
         if let Some(s) = ledger.sessions.remove(&id) {
             ledger.week.carry += (s.total - s.week_baseline).max(0.0);
+            ledger.week.estimated |= s.estimated && s.total > s.week_baseline;
             changed = true;
         }
     }
@@ -424,6 +533,7 @@ fn update_cost_ledger(
             s.week_baseline = s.total;
         }
         ledger.week = WeekBucket {
+            estimated: false,
             start: now_ms,
             carry: 0.0,
         };
@@ -431,13 +541,32 @@ fn update_cost_ledger(
     }
 
     let session_id = non_empty_session_id(stdin).unwrap_or("");
-    let native_cost = get_native_cost_usd(stdin, allow_routed_cost);
-
     if !session_id.is_empty()
-        && let Some(cost) = native_cost
+        && let Some(current) = session
     {
+        let cost = current.usd;
+        let estimated = current.estimated;
+        let baseline = current.before(&ledger.date);
+        let week_baseline = window_start
+            .map(|start| current.before(&local_date_key(start)))
+            .unwrap_or(0.0);
         if let Some(existing) = ledger.sessions.get_mut(session_id) {
-            if cost > existing.total {
+            // A real bill replaces an estimate even when lower. Rescale prior
+            // period baselines so a reconciliation does not count the session twice.
+            if existing.estimated && !estimated {
+                let scale = if existing.total > 0.0 {
+                    cost / existing.total
+                } else {
+                    0.0
+                };
+                existing.baseline *= scale;
+                existing.week_baseline *= scale;
+                existing.total = cost;
+                existing.estimated = false;
+                changed = true;
+            } else if existing.estimated == estimated && cost > existing.total {
+                existing.baseline = existing.baseline.max(baseline);
+                existing.week_baseline = existing.week_baseline.max(week_baseline);
                 existing.total = cost;
                 changed = true;
             }
@@ -451,8 +580,9 @@ fn update_cost_ledger(
             ledger.sessions.insert(
                 session_id.to_owned(),
                 LedgerSession {
-                    baseline: 0.0,
-                    week_baseline: 0.0,
+                    estimated,
+                    baseline,
+                    week_baseline,
                     total: cost,
                     ts: now_ms,
                 },
@@ -489,10 +619,19 @@ fn update_cost_ledger(
     Some(CostTotals {
         today_usd,
         week_usd,
+        today_estimated: ledger
+            .sessions
+            .values()
+            .any(|s| s.estimated && s.total > s.baseline),
+        week_estimated: ledger.week.estimated
+            || ledger
+                .sessions
+                .values()
+                .any(|s| s.estimated && s.total > s.week_baseline),
     })
 }
 
-fn local_date_key(now_ms: i64) -> String {
+pub(crate) fn local_date_key(now_ms: i64) -> String {
     if let Some(dt) = Local.timestamp_millis_opt(now_ms).single() {
         format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())
     } else {
@@ -529,6 +668,12 @@ fn calendar_week_start_ms(now_ms: i64, start_day: Weekday) -> Option<i64> {
 // ---- Auth & Plan Tier resolution
 
 pub fn resolve_auth_info(stdin: &StdinData, home_dir: Option<&Path>) -> Option<AuthInfo> {
+    let email = stdin
+        .email
+        .as_deref()
+        .map(sanitize_display_text)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     // API key environment override check
     let has_api_key = std::env::var("ANTHROPIC_API_KEY")
         .ok()
@@ -537,7 +682,7 @@ pub fn resolve_auth_info(stdin: &StdinData, home_dir: Option<&Path>) -> Option<A
             .ok()
             .is_some_and(|v| !v.trim().is_empty() && stdin.plan_tier.is_none());
 
-    if has_api_key && stdin.plan_tier.is_none() {
+    if has_api_key && stdin.plan_tier.is_none() && email.is_none() {
         return Some(AuthInfo {
             plan_label: Some("API Key".to_owned()),
             user_label: None,
@@ -553,11 +698,17 @@ pub fn resolve_auth_info(stdin: &StdinData, home_dir: Option<&Path>) -> Option<A
             return Some(AuthInfo {
                 plan_label: Some(cleaned),
                 user_label: gcp_label,
-                email: None,
+                email,
             });
         }
     }
 
+    if email.is_some() {
+        return Some(AuthInfo {
+            email,
+            ..Default::default()
+        });
+    }
     // Fallback to ~/.claude.json oauthAccount for compatibility
     let claude_json: PathBuf = home_dir?.join(".claude.json");
     let raw = fs::read_to_string(claude_json).ok()?;

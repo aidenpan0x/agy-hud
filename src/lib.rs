@@ -16,7 +16,7 @@ pub mod vcs;
 use crate::ansi::paint;
 use crate::config::{HudColorName, HudColorValue, HudConfig, load_config_files};
 use crate::i18n::{Language, MessageKey, t};
-use crate::metrics::{get_cost_totals, resolve_auth_info, resolve_output_speed};
+use crate::metrics::{record_cost_totals, resolve_auth_info, resolve_output_speed, session_cost};
 use crate::probes::{collect_memory_usage, count_configs, detect_terminal_width, run_extra_cmd};
 use crate::render::render_hud;
 use crate::sanitize::sanitize_display_text;
@@ -236,9 +236,9 @@ pub fn build_render_context(
     let seven_day_reset = usage_data.as_ref().and_then(|u| u.seven_day_reset_at_ms);
     let cost_totals = if config.display.show_daily_cost || config.display.show_weekly_cost {
         data_dir.and_then(|dd| {
-            get_cost_totals(
+            record_cost_totals(
                 &stdin,
-                config.display.show_routed_cost,
+                session_cost(&stdin, &transcript, &config.display),
                 seven_day_reset,
                 config.display.weekly_cost_period,
                 dd,

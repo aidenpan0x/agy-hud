@@ -4,14 +4,14 @@ use crate::config::{
     HudColorValue, LineLayout, PathLevels,
 };
 use crate::i18n::{MessageKey, t};
-use crate::metrics::{format_auth_segment, format_usd, get_native_cost_usd};
+use crate::metrics::{format_auth_segment, format_usd, session_cost};
 use crate::render::format_duration_short;
 use crate::sanitize::{display_label, get_file_href, safe_hyperlink, sanitize_display_text};
 use crate::stdin::{
     format_effort, format_model_name, get_provider_label, is_antigravity_payload,
     resolve_effort_level, resolve_model_name, stdin_text, strip_redundant_effort_suffix,
 };
-use crate::types::{AgentStatus, GitStatus, OpenTaskKind, RenderContext, VcsKind};
+use crate::types::{AgentStatus, FileChangeType, GitStatus, OpenTaskKind, RenderContext, VcsKind};
 use std::path::Path;
 
 const DEFAULT_SEGMENTS: &[FirstLineSegment] = &[
@@ -103,10 +103,18 @@ pub fn render_cost_segment(ctx: &RenderContext) -> Option<String> {
     let lang = ctx.config.language;
     let mut parts = Vec::new();
 
+    let amount = |usd, estimated| {
+        let prefix = if estimated { "~" } else { "" };
+        format!("{prefix}{}", format_usd(usd))
+    };
     if d.show_cost
-        && let Some(session_usd) = get_native_cost_usd(&ctx.stdin, d.show_routed_cost)
+        && let Some(cost) = session_cost(&ctx.stdin, &ctx.transcript, d)
     {
-        let mut s = format_usd(session_usd);
+        let mut s = format!(
+            "{} {}",
+            t(lang, MessageKey::LabelCost),
+            amount(cost.usd, cost.estimated)
+        );
         if let Some(sub) = ctx.stdin.cost.as_ref().and_then(|c| c.subagent_usd)
             && sub.is_finite()
             && sub > 0.0
@@ -114,6 +122,8 @@ pub fn render_cost_segment(ctx: &RenderContext) -> Option<String> {
             s.push_str(&format!(" (sub: {})", format_usd(sub)));
         }
         parts.push(s);
+    } else if d.show_cost && d.estimate_cost {
+        parts.push(format!("{} —", t(lang, MessageKey::LabelCost)));
     }
 
     if let Some(totals) = &ctx.cost_totals {
@@ -121,7 +131,7 @@ pub fn render_cost_segment(ctx: &RenderContext) -> Option<String> {
             parts.push(format!(
                 "{} {}",
                 t(lang, MessageKey::LabelToday),
-                format_usd(totals.today_usd)
+                amount(totals.today_usd, totals.today_estimated)
             ));
         }
         if d.show_weekly_cost
@@ -130,7 +140,7 @@ pub fn render_cost_segment(ctx: &RenderContext) -> Option<String> {
             parts.push(format!(
                 "{} {}",
                 t(lang, MessageKey::LabelWeek),
-                format_usd(week)
+                amount(week, totals.week_estimated)
             ));
         }
     }
@@ -138,7 +148,7 @@ pub fn render_cost_segment(ctx: &RenderContext) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    Some(paint(&ctx.config.colors.label, &parts.join(" · ")))
+    Some(paint(&ctx.config.colors.label, &parts.join(" │ ")))
 }
 
 /// Render standalone `Compactions` badge.
@@ -252,7 +262,10 @@ fn render_first_line_segment(
                         .map(|start| now_ms.saturating_sub(start))
                         .filter(|&ms| ms > 0)
                 })?;
-            Some(paint(label_col, &format_duration_short(dur_ms)))
+            Some(paint(
+                label_col,
+                &format!("⏱ {}", format_duration_short(dur_ms)),
+            ))
         }
         FirstLineSegment::Cost => {
             if ctx.config.line_layout == LineLayout::Expanded
@@ -276,7 +289,10 @@ fn render_first_line_segment(
             }
             let spd = ctx.output_speed.filter(|v| v.is_finite() && *v > 0.0)?;
             let unit = t(lang, MessageKey::FormatTokPerSec);
-            Some(paint(label_col, &format!("{spd:.1} {unit}")))
+            Some(paint(
+                label_col,
+                &format!("{}: {spd:.1} {unit}", t(lang, MessageKey::FormatOut)),
+            ))
         }
         FirstLineSegment::Auth => {
             format_auth_segment(ctx.auth_info.as_ref(), d).map(|s| paint(label_col, &s))
@@ -436,7 +452,10 @@ fn format_project_path(
     show_launch_dir: bool,
 ) -> String {
     let clean_cwd = sanitize_display_text(cwd);
-    if show_launch_dir && let Some(proj_raw) = project_dir {
+    if levels != PathLevels::Full
+        && show_launch_dir
+        && let Some(proj_raw) = project_dir
+    {
         let clean_proj = sanitize_display_text(proj_raw);
         let p_cwd = Path::new(&clean_cwd);
         let p_proj = Path::new(&clean_proj);
@@ -574,23 +593,41 @@ fn render_vcs_block(ctx: &RenderContext, st: &GitStatus) -> Option<String> {
             let add_part = paint(&green, &format!("+{}", diff.added));
             let del_part = paint(&colors.critical, &format!("-{}", diff.deleted));
             body.push_str(&format!(" [{add_part} {del_part}]"));
-            if let Some(fs) = &st.file_stats
-                && fs.untracked > 0
-            {
-                body.push(' ');
-                body.push_str(&paint(&colors.label, &format!("?{}", fs.untracked)));
-            }
-        } else if let Some(fs) = &st.file_stats
-            && let Some(summary) = format_file_counts(fs)
-        {
-            body.push(' ');
-            body.push_str(&paint(&colors.label, &summary));
         }
     }
 
     let open = paint(&colors.git, "git:(");
     let close = paint(&colors.git, ")");
     Some(format!("{open}{body}{close}"))
+}
+
+pub(super) fn render_file_details(ctx: &RenderContext) -> Option<String> {
+    const LIMIT: usize = 5;
+    if !ctx.config.git_status.enabled || !ctx.config.git_status.show_file_stats {
+        return None;
+    }
+    let stats = ctx.git_status.as_ref()?.file_stats.as_ref()?;
+    let mut parts = Vec::new();
+    for file in stats.tracked_files.iter().take(LIMIT) {
+        let marker = match file.change_type {
+            FileChangeType::Modified => "~",
+            FileChangeType::Added => "+",
+            FileChangeType::Deleted => "-",
+        };
+        let name = sanitize_display_text(&file.basename);
+        let mut item = format!("{marker}{name}");
+        if let Some(diff) = file.line_diff {
+            item.push_str(&format!("(+{} -{})", diff.added, diff.deleted));
+        }
+        parts.push(item);
+    }
+    if stats.tracked_files.len() > LIMIT {
+        parts.push(format!("+{} more", stats.tracked_files.len() - LIMIT));
+    }
+    if stats.untracked > 0 {
+        parts.push(format!("?{}", stats.untracked));
+    }
+    (!parts.is_empty()).then(|| paint(&ctx.config.colors.label, &parts.join(" ")))
 }
 
 fn format_file_counts(fs: &crate::types::FileStats) -> Option<String> {

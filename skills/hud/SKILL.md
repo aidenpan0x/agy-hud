@@ -37,7 +37,7 @@ Use this skill to set up, customize, preview, or troubleshoot the `agy-hud` stat
 
 ## 3. Configure Language, Layout & Elements
 
-All 112 configuration keys are validated before saving, and an undo snapshot is recorded automatically:
+Configuration keys are validated before saving, and an undo snapshot is recorded automatically.
 
 - **Search available keys and defaults**:
   ```bash

@@ -85,7 +85,7 @@ fn help_lines() -> Vec<String> {
         "  agy-hud install [--replace] [--padding N] [--stack-with-default] [--migrate-claude-hud]".to_owned(),
         "  agy-hud uninstall                            Restore previous statusLine or remove agy-hud".to_owned(),
         "  agy-hud doctor                               Output JSON health & config diagnostics".to_owned(),
-        "  agy-hud schema [keywords...]                 Search all 112 configuration keys".to_owned(),
+        "  agy-hud schema [keywords...]                 Search configuration keys".to_owned(),
         "  agy-hud preview [--set k=v]... [--width N] [--state <json|file>] [--last]".to_owned(),
         "  agy-hud set <key=value>... | --undo          Validate and persist configuration changes".to_owned(),
         "  agy-hud report [--note <text>] [--expect <rule>]...  Generate privacy-masked debug report".to_owned(),

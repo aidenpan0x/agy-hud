@@ -58,7 +58,16 @@ pub fn get_context_usage(
     let tokens = if live > 0 {
         live
     } else {
-        transcript_tokens.unwrap_or(0)
+        transcript_tokens
+            .or_else(|| {
+                let window = stdin.context_window.as_ref()?;
+                if is_antigravity_payload(stdin) && window.total_output_tokens == Some(0) {
+                    window.total_input_tokens
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
     };
 
     if let Some(compact_win) = auto_compact_window

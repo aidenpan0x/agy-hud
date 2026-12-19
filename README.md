@@ -44,6 +44,20 @@ agy-hud set --undo
 
 See the [minimal English configuration](examples/minimal-en.json) and [expanded Chinese configuration](examples/full-zh-hans.json). Global settings live in `~/.gemini/antigravity-cli/agy-hud.json`. Set `AGY_HUD_CONFIG_DIR` to change the configuration directory or `AGY_HUD_DATA_DIR` to relocate session data. Keep local snapshots private because they can contain session details.
 
+## Full Chinese layout and cost estimates
+
+The [full Chinese example](examples/full-zh-hans.json) displays absolute paths and the full account email. Hide these before screen sharing with `agy-hud set pathLevels=1 display.showAuthUser=false`. Expanded Git details show up to five changed files, the remaining file count and untracked files.
+
+To enable cost estimates on an existing configuration, run
+
+```sh
+agy-hud set display.estimateCost=true display.showCost=true display.showDailyCost=true display.showWeeklyCost=true display.weeklyCostPeriod=monday
+```
+
+With no native cost, the HUD uses [Google's standard global API prices](https://cloud.google.com/model-garden/pricing) as of December 19, 2026 for Gemini 4 Carbon, Argon, Neon and Hydrogen. It prices each model's input, cached reads, cache creation and output separately. This estimates equivalent token charges, excluding subscription fees, discounts and tool charges. Rates are bundled with the binary.
+
+A tilde marks an estimate, including any daily or weekly total that contains one. A dash means the required data or model price is unavailable. A native bill replaces the corresponding estimate. The ledger covers sessions observed by the HUD and groups dated usage by local day. Undated usage counts from first observation. Preview does not update the ledger. Quota percentages come from reported usage only.
+
 ## Development
 
 ```sh
