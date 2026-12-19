@@ -1,6 +1,6 @@
 [package]
 name = "agy-hud"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "High-performance real-time status line HUD for Google Antigravity CLI (agy), ported from claude-hud"
 license = "MIT"
