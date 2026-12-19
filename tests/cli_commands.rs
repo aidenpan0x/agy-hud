@@ -628,6 +628,114 @@ fn doctor_outputs_valid_json_and_redacts_secrets() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn install_puts_the_binary_in_the_agy_directory_and_links_a_launcher() -> std::io::Result<()> {
+    let (root, home, cfg) = temp_sandbox("install_layout");
+    let built = fs::read(env!("CARGO_BIN_EXE_agy-hud"))?;
+    let installed = cfg.join("bin").join("agy-hud");
+    let launcher = home.join(".local").join("bin").join("agy-hud");
+
+    let out = run_bin(&["install", "--stack-with-default"], None, &home, &[]);
+    assert!(
+        out.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&installed)?, built);
+    assert_eq!(fs::read_link(&launcher)?, installed);
+    let settings: Value = serde_json::from_str(&fs::read_to_string(cfg.join("settings.json"))?)?;
+    assert_eq!(
+        settings["statusLine"]["command"].as_str().map(Path::new),
+        Some(installed.as_path())
+    );
+
+    // The launcher runs the installed copy, and installing again through it keeps both intact.
+    let via_launcher = |args: &[&str]| {
+        Command::new(&launcher)
+            .args(args)
+            .env("HOME", &home)
+            .env("AGY_HUD_CONFIG_DIR", &cfg)
+            .env("AGY_HUD_DATA_DIR", cfg.join("agy-hud-data"))
+            .output()
+    };
+    let version = via_launcher(&["--version"])?;
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("agy-hud "));
+    let again = via_launcher(&["install", "--stack-with-default"])?;
+    assert!(
+        again.status.success(),
+        "install through the launcher failed: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(fs::read(&installed)?, built);
+    assert_eq!(fs::read_link(&launcher)?, installed);
+
+    let doctor: Value = serde_json::from_slice(&run_bin(&["doctor"], None, &home, &[]).stdout)?;
+    assert_eq!(doctor["launcher"]["linked"], true);
+    assert_eq!(doctor["remediation"], serde_json::json!([]));
+
+    assert!(run_bin(&["uninstall"], None, &home, &[]).status.success());
+    assert!(
+        !installed.exists(),
+        "uninstall must remove the installed binary"
+    );
+    assert!(
+        fs::symlink_metadata(&launcher).is_err(),
+        "uninstall must remove the launcher"
+    );
+    fs::remove_dir_all(root)
+}
+
+#[cfg(unix)]
+#[test]
+fn install_and_uninstall_leave_a_foreign_launcher_alone() -> std::io::Result<()> {
+    let (root, home, cfg) = temp_sandbox("install_foreign_launcher");
+    let installed = cfg.join("bin").join("agy-hud");
+    let launcher_dir = home.join(".local").join("bin");
+    let launcher = launcher_dir.join("agy-hud");
+    fs::create_dir_all(&launcher_dir)?;
+
+    // An install refused over a third-party statusLine copies and links nothing.
+    let settings = cfg.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"statusLine":{"type":"command","command":"other-status"}}"#,
+    )?;
+    assert_eq!(
+        run_bin(&["install"], None, &home, &[]).status.code(),
+        Some(1)
+    );
+    assert!(!installed.exists() && fs::symlink_metadata(&launcher).is_err());
+    fs::remove_file(&settings)?;
+
+    for foreign_is_link in [false, true] {
+        if foreign_is_link {
+            std::os::unix::fs::symlink("/bin/sh", &launcher)?;
+        } else {
+            fs::write(&launcher, "#!/bin/sh\n")?;
+        }
+        let out = run_bin(&["install"], None, &home, &[]);
+        let notes = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && notes.contains("left unchanged"),
+            "install must succeed and report the foreign launcher: {notes}"
+        );
+        assert!(installed.is_file());
+        let doctor: Value = serde_json::from_slice(&run_bin(&["doctor"], None, &home, &[]).stdout)?;
+        assert_eq!(doctor["launcher"]["linked"], false);
+
+        assert!(run_bin(&["uninstall"], None, &home, &[]).status.success());
+        assert!(!installed.exists());
+        if foreign_is_link {
+            assert_eq!(fs::read_link(&launcher)?, Path::new("/bin/sh"));
+        } else {
+            assert_eq!(fs::read_to_string(&launcher)?, "#!/bin/sh\n");
+        }
+        fs::remove_file(&launcher)?;
+    }
+    fs::remove_dir_all(root)
+}
+
 #[test]
 fn preview_never_exports_usage_but_live_render_does() -> std::io::Result<()> {
     let (root, home, cfg) = temp_sandbox("preview_snapshot");

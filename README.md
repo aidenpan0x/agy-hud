@@ -11,25 +11,25 @@ With Git and a current stable Rust toolchain installed, build a local copy and p
 ```sh
 git clone https://github.com/aidenpan0x/agy-hud.git
 cd agy-hud
-cargo install --path . --locked
-agy-hud preview --width 100
-agy-hud preview --set language=zh-Hans --set lineLayout=compact
+cargo build --release --locked
+./target/release/agy-hud preview --width 100
+./target/release/agy-hud preview --set language=zh-Hans --set lineLayout=compact
 ```
 
-Cargo normally puts the binary in `~/.cargo/bin`. Make sure that directory is on your `PATH`. Preview leaves your settings and external usage snapshot untouched.
+Preview leaves your settings and external usage snapshot untouched.
 
 ## Enable the status line
 
 ```sh
-agy-hud install
+./target/release/agy-hud install
 agy-hud doctor
 ```
 
-The installer registers the binary in `~/.gemini/antigravity-cli/settings.json`. To keep the built-in status line visible too, use `agy-hud install --stack-with-default --padding 1`.
+The installer copies the binary into `~/.gemini/antigravity-cli/bin`, registers that copy in `~/.gemini/antigravity-cli/settings.json` and links it as `~/.local/bin/agy-hud`, next to `agy`, so `agy-hud` runs by name wherever `agy` does. It leaves alone an existing `~/.local/bin/agy-hud` that it did not create. After building a newer version, run its `install` again to update the copy. To keep the built-in status line visible too, use `agy-hud install --stack-with-default --padding 1`.
 
 If another command owns the status line, installation stops. Use `agy-hud install --replace` to save the previous entry in `agy-hud.backup.json` and switch to agy-hud.
 
-Run `agy-hud uninstall` to restore that entry or remove the agy-hud registration. It leaves third-party commands and custom wrappers alone. Both `uninstall` and `doctor` take no arguments. Unsupported flags such as `uninstall --dry-run` return exit code 1 without changing settings.
+Run `agy-hud uninstall` to restore that entry or remove the agy-hud registration. It also removes the installed copy and its link. It leaves third-party commands and custom wrappers alone. Both `uninstall` and `doctor` take no arguments. Unsupported flags such as `uninstall --dry-run` return exit code 1 without changing settings.
 
 ## Customize
 

@@ -18,7 +18,7 @@ Use this skill to set up, customize, preview, or troubleshoot the `agy-hud` stat
 
 ## 2. Install or Uninstall in Antigravity CLI
 
-- **Standard install** (writes `statusLine` object into `~/.gemini/antigravity-cli/settings.json`):
+- **Standard install** (copies the binary into `~/.gemini/antigravity-cli/bin`, writes the `statusLine` object into `~/.gemini/antigravity-cli/settings.json` and links `~/.local/bin/agy-hud` so the command runs by name):
   ```bash
   agy-hud install
   ```
@@ -30,7 +30,7 @@ Use this skill to set up, customize, preview, or troubleshoot the `agy-hud` stat
   ```bash
   agy-hud install --replace --migrate-claude-hud
   ```
-- **Uninstall and restore previous `statusLine` backup**:
+- **Uninstall, restore the previous `statusLine` backup and remove the installed binary and its link**:
   ```bash
   agy-hud uninstall
   ```

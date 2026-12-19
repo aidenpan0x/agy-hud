@@ -67,9 +67,9 @@ pub fn run_subcommand(args: &[String]) -> HudResult<Vec<String>> {
         "--version" | "-V" => Ok(vec![format!("agy-hud {}", env!("CARGO_PKG_VERSION"))]),
         "schema" => Ok(run_schema(rest)),
         "install" => run_install(rest, &cfg_dir, home.as_deref()),
-        "uninstall" => run_uninstall(&cfg_dir),
+        "uninstall" => run_uninstall(&cfg_dir, home.as_deref()),
         "set" => run_set(rest, &cfg_dir),
-        "doctor" => run_doctor(&cfg_dir, &data_dir),
+        "doctor" => run_doctor(&cfg_dir, &data_dir, home.as_deref()),
         "preview" => run_preview(rest, &cfg_dir, &data_dir, home.as_deref()),
         "report" => run_report(rest, &cfg_dir, &data_dir),
         other => Err(HudError::Command(format!("unknown subcommand '{other}'"))),
@@ -83,7 +83,7 @@ fn help_lines() -> Vec<String> {
         "USAGE:".to_owned(),
         "  agy-hud [--extra-cmd <cmd>]                  Render status line from stdin JSON".to_owned(),
         "  agy-hud install [--replace] [--padding N] [--stack-with-default] [--migrate-claude-hud]".to_owned(),
-        "  agy-hud uninstall                            Restore previous statusLine or remove agy-hud".to_owned(),
+        "  agy-hud uninstall                            Restore previous statusLine and remove agy-hud".to_owned(),
         "  agy-hud doctor                               Output JSON health & config diagnostics".to_owned(),
         "  agy-hud schema [keywords...]                 Search configuration keys".to_owned(),
         "  agy-hud preview [--set k=v]... [--width N] [--state <json|file>] [--last]".to_owned(),
@@ -152,10 +152,7 @@ fn run_install(args: &[String], cfg_dir: &Path, home_dir: Option<&Path>) -> HudR
         atomic_write_json(&backup_path, existing_sl)?;
     }
 
-    let exe_path = std::env::current_exe().map_err(|source| HudError::Io {
-        path: PathBuf::from("agy-hud"),
-        source,
-    })?;
+    let exe_path = install_binary(cfg_dir)?;
     let exe_str = exe_path.to_string_lossy();
     let command_str = if exe_str.contains(' ') {
         format!("\"{exe_str}\"")
@@ -181,6 +178,7 @@ fn run_install(args: &[String], cfg_dir: &Path, home_dir: Option<&Path>) -> HudR
         "Installed agy-hud into {} (command: {command_str})",
         settings_path.display()
     )];
+    notes.push(link_launcher(&exe_path, home_dir));
 
     if migrate_claude && let Some(home) = home_dir {
         let claude_cfg = home
@@ -207,7 +205,155 @@ fn run_install(args: &[String], cfg_dir: &Path, home_dir: Option<&Path>) -> HudR
     Ok(notes)
 }
 
-fn run_uninstall(cfg_dir: &Path) -> HudResult<Vec<String>> {
+/// Subdirectory of the Antigravity CLI directory that holds the installed binary.
+const INSTALL_BIN_DIR: &str = "bin";
+/// Home-relative directory the Antigravity CLI installer puts `agy` in and adds to `PATH`.
+const LAUNCHER_DIR: [&str; 2] = [".local", "bin"];
+
+fn binary_file_name() -> String {
+    format!("agy-hud{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn installed_binary_path(cfg_dir: &Path) -> PathBuf {
+    let joined = cfg_dir.join(INSTALL_BIN_DIR).join(binary_file_name());
+    std::path::absolute(&joined).unwrap_or(joined)
+}
+
+fn launcher_path(home_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = LAUNCHER_DIR
+        .iter()
+        .fold(home_dir?.to_path_buf(), |dir, part| dir.join(part));
+    Some(dir.join(binary_file_name()))
+}
+
+fn is_our_launcher(link: &Path, installed: &Path) -> bool {
+    fs::read_link(link).is_ok_and(|target| target == installed)
+}
+
+/// Put a copy of the running binary into the Antigravity CLI directory and return its path.
+fn install_binary(cfg_dir: &Path) -> HudResult<PathBuf> {
+    let running = std::env::current_exe().map_err(|source| HudError::Io {
+        path: PathBuf::from("agy-hud"),
+        source,
+    })?;
+    let target = installed_binary_path(cfg_dir);
+    if let (Ok(from), Ok(to)) = (fs::canonicalize(&running), fs::canonicalize(&target))
+        && from == to
+    {
+        return Ok(target);
+    }
+    if let Some(bin_dir) = target.parent() {
+        fs::create_dir_all(bin_dir).map_err(|source| HudError::Io {
+            path: bin_dir.to_path_buf(),
+            source,
+        })?;
+    }
+    // Stage the copy beside the target and rename it into place: a render that is running
+    // the previous binary keeps its file, and the next one starts the complete new copy.
+    let staged = target.with_file_name(format!(
+        ".{}.{}.tmp",
+        binary_file_name(),
+        std::process::id()
+    ));
+    if let Err(source) = fs::copy(&running, &staged).and_then(|_| fs::rename(&staged, &target)) {
+        let leftover = match fs::remove_file(&staged) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                format!("; {} was left behind: {err}", staged.display())
+            }
+            _ => String::new(),
+        };
+        return Err(HudError::Command(format!(
+            "cannot install the binary into {}: {source}{leftover}",
+            target.display()
+        )));
+    }
+    Ok(target)
+}
+
+#[cfg(unix)]
+fn is_on_path(dir: &Path) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|p| p == dir))
+}
+
+/// Link the installed binary into the directory that holds `agy`, so `agy-hud` runs by
+/// name wherever `agy` does. A failure here leaves the status line working, so it is
+/// reported in the returned line instead of failing the install.
+#[cfg(unix)]
+fn link_launcher(installed: &Path, home_dir: Option<&Path>) -> String {
+    let full_path_hint = format!("run {} by its full path", installed.display());
+    let Some(link) = launcher_path(home_dir) else {
+        return format!("No home directory found; {full_path_hint}");
+    };
+    match fs::symlink_metadata(&link) {
+        Ok(_) if is_our_launcher(&link, installed) => {}
+        Ok(_) => {
+            return format!(
+                "{} already exists and was left unchanged; {full_path_hint}",
+                link.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let created = link
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| std::os::unix::fs::symlink(installed, &link));
+            if let Err(err) = created {
+                return format!("Could not link {}: {err}; {full_path_hint}", link.display());
+            }
+        }
+        Err(err) => {
+            return format!(
+                "Could not inspect {}: {err}; {full_path_hint}",
+                link.display()
+            );
+        }
+    }
+    let path_hint = match link.parent() {
+        Some(dir) if !is_on_path(dir) => {
+            format!("; add {} to PATH to run agy-hud by name", dir.display())
+        }
+        _ => String::new(),
+    };
+    format!(
+        "Linked {} -> {}{path_hint}",
+        link.display(),
+        installed.display()
+    )
+}
+
+#[cfg(not(unix))]
+fn link_launcher(installed: &Path, _home_dir: Option<&Path>) -> String {
+    format!(
+        "Add {} to PATH or run it by its full path",
+        installed.display()
+    )
+}
+
+/// Remove what `install` added outside `settings.json`: the launcher link, when it still
+/// points at the installed binary, and the installed binary itself.
+fn remove_installed_files(cfg_dir: &Path, home_dir: Option<&Path>) -> Vec<String> {
+    let installed = installed_binary_path(cfg_dir);
+    let launcher = launcher_path(home_dir).filter(|link| is_our_launcher(link, &installed));
+    let mut notes = Vec::new();
+    for path in launcher
+        .into_iter()
+        .chain(installed.exists().then_some(installed))
+    {
+        notes.push(match fs::remove_file(&path) {
+            Ok(()) => format!("Removed {}", path.display()),
+            Err(err) => format!("Could not remove {}: {err}", path.display()),
+        });
+    }
+    notes
+}
+
+fn run_uninstall(cfg_dir: &Path, home_dir: Option<&Path>) -> HudResult<Vec<String>> {
+    let mut notes = unregister_status_line(cfg_dir)?;
+    notes.extend(remove_installed_files(cfg_dir, home_dir));
+    Ok(notes)
+}
+
+fn unregister_status_line(cfg_dir: &Path) -> HudResult<Vec<String>> {
     let settings_path = cfg_dir.join("settings.json");
     if !settings_path.exists() {
         return Ok(vec![
@@ -301,7 +447,7 @@ fn run_set(args: &[String], cfg_dir: &Path) -> HudResult<Vec<String>> {
     )])
 }
 
-fn run_doctor(cfg_dir: &Path, data_dir: &Path) -> HudResult<Vec<String>> {
+fn run_doctor(cfg_dir: &Path, data_dir: &Path, home_dir: Option<&Path>) -> HudResult<Vec<String>> {
     let settings_path = cfg_dir.join("settings.json");
     let settings_map = read_optional_json_map(&settings_path)?;
 
@@ -324,10 +470,18 @@ fn run_doctor(cfg_dir: &Path, data_dir: &Path) -> HudResult<Vec<String>> {
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
     let hb = read_heartbeat(data_dir);
+    let installed = installed_binary_path(cfg_dir);
+    let launcher = launcher_path(home_dir);
+    let launcher_linked = launcher
+        .as_deref()
+        .is_some_and(|link| is_our_launcher(link, &installed));
 
     let mut remediations = Vec::new();
     if !registered {
         remediations.push("Run `agy-hud install` to register statusLine in settings.json");
+    }
+    if cfg!(unix) && !launcher_linked {
+        remediations.push("Run `agy-hud install` to link agy-hud next to agy so it runs by name");
     }
     if !loaded.problems.is_empty() {
         remediations
@@ -346,6 +500,10 @@ fn run_doctor(cfg_dir: &Path, data_dir: &Path) -> HudResult<Vec<String>> {
             "path": settings_path.to_string_lossy(),
             "registered": registered,
             "command": redacted_cmd,
+        },
+        "launcher": {
+            "path": launcher.map(|p| p.to_string_lossy().into_owned()),
+            "linked": launcher_linked,
         },
         "config": {
             "global_path": cfg_path.to_string_lossy(),
