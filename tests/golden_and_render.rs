@@ -121,7 +121,7 @@ fn default_expanded_two_line_view() {
 }
 
 #[test]
-fn context_thresholds_token_breakdown_and_other_window() {
+fn context_thresholds_token_breakdown_and_full_capacity() {
     // 1. Critical >= 85% turns red (\x1b[31m) and shows (in: Xk, cache: Yk)
     let mut ctx = base_ctx();
     if let Some(cw) = &mut ctx.stdin.context_window {

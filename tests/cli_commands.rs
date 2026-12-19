@@ -293,6 +293,145 @@ fn full_hud_estimates_mixed_models_and_reconciles_native_cost() -> std::io::Resu
 }
 
 #[test]
+fn estimate_prices_tokens_with_configured_cost_rates() -> std::io::Result<()> {
+    let (root, home, cfg) = temp_sandbox("cost_rates");
+    let log = root.join("transcript.jsonl");
+    fs::write(
+        &log,
+        r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":1000000,"output_tokens":100000}"#,
+    )?;
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string("examples/full-zh-hans.json")?)?;
+    config["display"]["costRates"] = serde_json::json!([]);
+    fs::write(cfg.join("agy-hud.json"), config.to_string())?;
+    let state = serde_json::json!({
+        "conversation_id":"rates-session","product":"antigravity","cost":null,"quota":null,
+        "transcript_path":log,"cwd":"/some/absolute/path/to/repo",
+        "model":{"id":"gemini-4-carbon-high"}
+    });
+    let render = || {
+        let out = run_bin(&[], Some(state.to_string().as_bytes()), &home, &[]);
+        assert!(out.status.success());
+        strip_ansi(&String::from_utf8_lossy(&out.stdout))
+    };
+    let set_rates = |rates: &str| {
+        let pair = format!("display.costRates={rates}");
+        let out = run_bin(&["set", &pair], None, &home, &[]);
+        assert!(
+            out.status.success(),
+            "set {pair} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let unpriced = render();
+    assert!(
+        unpriced.contains("费用 —") && !unpriced.contains("~$"),
+        "no configured rate must leave the estimate unavailable: {unpriced}"
+    );
+
+    // A rate for the base model also prices its effort variant: 1M * $2 + 0.1M * $10.
+    set_rates(
+        r#"[{"model":"Gemini 4 Carbon","input":2.0,"cacheRead":0.5,"output":10.0,"cacheCreation":2.5}]"#,
+    );
+    let base = render();
+    assert!(base.contains("费用 ~$3.00"), "{base}");
+
+    // An entry naming the variant itself wins over the base model: 1M * $5 + 0.1M * $20.
+    set_rates(concat!(
+        r#"[{"model":"Gemini 4 Carbon","input":2.0,"cacheRead":0.5,"output":10.0,"cacheCreation":2.5},"#,
+        r#"{"model":"gemini-4-carbon-high","input":5.0,"cacheRead":0.5,"output":20.0,"cacheCreation":5.0}]"#
+    ));
+    let exact = render();
+    assert!(exact.contains("费用 ~$7.00"), "{exact}");
+
+    set_rates(
+        r#"[{"model":"gemini-4-neon","input":3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75}]"#,
+    );
+    let other_model = render();
+    assert!(
+        other_model.contains("费用 —") && !other_model.contains("费用 ~$"),
+        "a rate for another model must not price this session: {other_model}"
+    );
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn malformed_cost_rates_are_rejected_by_set_and_dropped_on_load() -> std::io::Result<()> {
+    let (root, home, cfg) = temp_sandbox("cost_rates_invalid");
+    let cfg_file = cfg.join("agy-hud.json");
+    let valid = r#"display.costRates=[{"model":"gemini-4-neon","input":3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75}]"#;
+    let accepted = run_bin(&["set", valid], None, &home, &[]);
+    assert!(
+        accepted.status.success(),
+        "valid rates rejected: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let saved = fs::read_to_string(&cfg_file)?;
+    assert!(saved.contains("gemini-4-neon"), "{saved}");
+
+    for (reason, rates) in [
+        (
+            "not an array",
+            r#"{"model":"gemini-4-neon","input":3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75}"#,
+        ),
+        (
+            "missing cacheCreation",
+            r#"[{"model":"gemini-4-neon","input":3.0,"cacheRead":0.15,"output":15.0}]"#,
+        ),
+        (
+            "negative price",
+            r#"[{"model":"gemini-4-neon","input":-3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75}]"#,
+        ),
+        (
+            "non-numeric price",
+            r#"[{"model":"gemini-4-neon","input":"3.0","cacheRead":0.15,"output":15.0,"cacheCreation":3.75}]"#,
+        ),
+        (
+            "unknown field",
+            r#"[{"model":"gemini-4-neon","input":3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75,"currency":"EUR"}]"#,
+        ),
+        (
+            "blank model",
+            r#"[{"model":"  ","input":3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75}]"#,
+        ),
+        (
+            "same model listed twice",
+            concat!(
+                r#"[{"model":"gemini-4-neon","input":3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75},"#,
+                r#"{"model":"Gemini 4 Neon","input":1.0,"cacheRead":0.1,"output":5.0,"cacheCreation":1.25}]"#
+            ),
+        ),
+    ] {
+        let pair = format!("display.costRates={rates}");
+        let out = run_bin(&["set", &pair], None, &home, &[]);
+        assert!(!out.status.success(), "{reason} must be rejected");
+        assert_eq!(
+            fs::read_to_string(&cfg_file)?,
+            saved,
+            "{reason} must leave the config untouched"
+        );
+    }
+
+    fs::write(
+        &cfg_file,
+        r#"{"display":{"estimateCost":true,"costRates":[{"model":"gemini-4-neon","input":-3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75}]}}"#,
+    )?;
+    let loaded = load_config_files(Some(&cfg_file), None);
+    assert!(
+        loaded
+            .problems
+            .iter()
+            .any(|problem| problem.contains("display.costRates")),
+        "invalid rates in the file must be reported: {:?}",
+        loaded.problems
+    );
+    assert!(loaded.config.display.estimate_cost);
+    assert!(loaded.config.display.cost_rates.is_empty());
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn doctor_rejects_unexpected_arguments() -> std::io::Result<()> {
     let (root, home, _) = temp_sandbox("doctor_args");
     for arg in ["--bad-option", "unexpected"] {

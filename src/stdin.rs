@@ -13,7 +13,6 @@ pub struct ContextUsage {
     pub percent: u8,
     pub tokens: u64,
     pub size: u64,
-    pub other_window: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +77,6 @@ pub fn get_context_usage(
             percent: pct,
             tokens,
             size: compact_win,
-            other_window: false,
         };
     }
 
@@ -96,15 +94,10 @@ pub fn get_context_usage(
         && nat.is_finite()
         && nat > 0.0
     {
-        let other_window = live > 0
-            && size > 0
-            && nat >= 5.0
-            && ((live as f64 * 100.0) / nat) < (size as f64 * 0.8);
         return ContextUsage {
             percent: clamp_percent(nat),
             tokens,
             size,
-            other_window,
         };
     }
 
@@ -117,7 +110,6 @@ pub fn get_context_usage(
         percent,
         tokens,
         size,
-        other_window: false,
     }
 }
 

@@ -52,11 +52,12 @@ To enable cost estimates on an existing configuration, run
 
 ```sh
 agy-hud set display.estimateCost=true display.showCost=true display.showDailyCost=true display.showWeeklyCost=true display.weeklyCostPeriod=monday
+agy-hud set 'display.costRates=[{"model":"gemini-4-neon","input":3.0,"cacheRead":0.15,"output":15.0,"cacheCreation":3.75}]'
 ```
 
-With no native cost, the HUD uses [Google's standard global API prices](https://cloud.google.com/model-garden/pricing) as of December 19, 2026 for Gemini 4 Carbon, Argon, Neon and Hydrogen. It prices each model's input, cached reads, cache creation and output separately. This estimates equivalent token charges, excluding subscription fees, discounts and tool charges. Rates are bundled with the binary.
+With no native cost, the HUD prices transcript tokens with the rates in `display.costRates`. Each entry gives one model's USD price per million tokens for input, cached reads, output and cache creation. An entry also covers that model's reasoning-effort variants, so `gemini-4-carbon` prices `gemini-4-carbon-high`. The binary carries no prices, and `set` replaces the whole list, so include every model you use. The [full Chinese example](examples/full-zh-hans.json) lists [Google's standard global API prices](https://cloud.google.com/model-garden/pricing) as of December 19, 2026 for Gemini 4 Carbon, Argon, Neon and Hydrogen. Google lists no cache-write price for Carbon and Argon, so the example charges cache creation at their input price, and its Neon and Hydrogen cache-write prices take effect on January 12, 2027. This estimates equivalent token charges, excluding subscription fees, discounts and tool charges.
 
-A tilde marks an estimate, including any daily or weekly total that contains one. A dash means the required data or model price is unavailable. A native bill replaces the corresponding estimate. The ledger covers sessions observed by the HUD and groups dated usage by local day. Undated usage counts from first observation. Preview does not update the ledger. Quota percentages come from reported usage only.
+A tilde marks an estimate, including any daily or weekly total that contains one. A dash means the required data is missing or a model in the session has no configured rate. A native bill replaces the corresponding estimate. The ledger covers sessions observed by the HUD and groups dated usage by local day. Undated usage counts from first observation. Preview does not update the ledger. Quota percentages come from reported usage only.
 
 ## Development
 
