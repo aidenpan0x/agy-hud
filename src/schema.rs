@@ -187,7 +187,13 @@ pub const SCHEMA_ENTRIES: &[SchemaEntry] = &[
     SchemaEntry {
         key: "display.estimateCost",
         value_type: "true | false",
-        description: "Estimate missing Gemini API costs from transcript tokens (~USD) and include them in enabled totals",
+        description: "Estimate missing costs from transcript tokens priced by display.costRates (~USD) and include them in enabled totals",
+        free_text: false,
+    },
+    SchemaEntry {
+        key: "display.costRates",
+        value_type: "array of {model, input, cacheRead, output, cacheCreation}",
+        description: "USD per million tokens for each model that estimateCost may price; a rate also covers the model's effort variants such as -high, and a model without a rate leaves the estimate unavailable",
         free_text: false,
     },
     SchemaEntry {

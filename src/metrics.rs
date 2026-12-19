@@ -1,4 +1,4 @@
-use crate::config::{DisplayConfig, WeeklyCostPeriod};
+use crate::config::{CostRate, DisplayConfig, WeeklyCostPeriod, normalize_model_id};
 use crate::sanitize::{sanitize_display_text, truncate_graphemes};
 use crate::stdin::is_routed_cloud_model;
 use crate::types::{AuthInfo, CostTotals, ScopedUsageWindow, StdinData, TranscriptData, UsageData};
@@ -257,26 +257,20 @@ impl SessionCost {
     }
 }
 
-// Global standard USD per million tokens, 2026-12-19.
-// https://cloud.google.com/model-garden/pricing
-fn gemini_rates(model: &str) -> Option<(f64, f64, f64, f64)> {
-    let normalized = model
-        .trim()
-        .to_ascii_lowercase()
-        .replace(" (", "-")
-        .replace([' ', '_'], "-");
-    let id = normalized.trim_end_matches(')').strip_prefix("gemini-4-")?;
-    let (family, effort) = id.split_once('-').unwrap_or((id, ""));
-    if !matches!(effort, "" | "minimal" | "low" | "medium" | "high" | "xhigh") {
-        return None;
-    }
-    // Uncached input, cache reads, output, cache creation.
-    match family {
-        "carbon" | "argon" => Some((4.0, 0.20, 20.0, 4.0)),
-        "neon" => Some((3.0, 0.15, 15.0, 3.75)),
-        "hydrogen" => Some((1.5, 0.075, 7.5, 1.875)),
-        _ => None,
-    }
+/// Pick the configured rate for a transcript model name. An exact model match wins;
+/// otherwise a rate also covers its model's reasoning-effort variants.
+fn find_cost_rate<'a>(rates: &'a [CostRate], model: &str) -> Option<&'a CostRate> {
+    let id = normalize_model_id(model);
+    let covers_effort_variant = |rate: &&CostRate| {
+        id.strip_prefix(normalize_model_id(&rate.model).as_str())
+            .is_some_and(|rest| {
+                matches!(rest, "-minimal" | "-low" | "-medium" | "-high" | "-xhigh")
+            })
+    };
+    rates
+        .iter()
+        .find(|rate| normalize_model_id(&rate.model) == id)
+        .or_else(|| rates.iter().find(covers_effort_variant))
 }
 
 pub(crate) fn session_cost(
@@ -302,11 +296,11 @@ pub(crate) fn session_cost(
         let mut usd = 0.0;
         for (model, usage) in models {
             // Refuse partial totals if a turn cannot be priced.
-            let (input, cached, output, creation) = gemini_rates(model)?;
-            usd += (usage.input_tokens as f64 * input
-                + usage.cache_read_tokens as f64 * cached
-                + usage.output_tokens as f64 * output
-                + usage.cache_creation_tokens as f64 * creation)
+            let rate = find_cost_rate(&d.cost_rates, model)?;
+            usd += (usage.input_tokens as f64 * rate.input
+                + usage.cache_read_tokens as f64 * rate.cache_read
+                + usage.output_tokens as f64 * rate.output
+                + usage.cache_creation_tokens as f64 * rate.cache_creation)
                 / 1_000_000.0;
         }
         daily.insert(date.clone(), usd);

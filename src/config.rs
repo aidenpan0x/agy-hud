@@ -382,6 +382,29 @@ impl Default for JjStatusConfig {
     }
 }
 
+/// Price of one model in USD per million tokens, read by `display.estimateCost`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CostRate {
+    pub model: String,
+    pub input: f64,
+    pub cache_read: f64,
+    pub output: f64,
+    pub cache_creation: f64,
+}
+
+/// Canonical form shared by configured rate models and transcript model names,
+/// so `Gemini 4 Carbon (High)` and `gemini-4-carbon-high` compare equal.
+pub(crate) fn normalize_model_id(model: &str) -> String {
+    model
+        .trim()
+        .to_ascii_lowercase()
+        .replace(" (", "-")
+        .replace([' ', '_'], "-")
+        .trim_end_matches(')')
+        .to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DisplayConfig {
@@ -395,6 +418,7 @@ pub struct DisplayConfig {
     pub show_config_counts: bool,
     pub show_cost: bool,
     pub estimate_cost: bool,
+    pub cost_rates: Vec<CostRate>,
     pub show_routed_cost: bool,
     pub show_daily_cost: bool,
     pub show_weekly_cost: bool,
@@ -479,6 +503,7 @@ impl Default for DisplayConfig {
             show_config_counts: false,
             show_cost: false,
             estimate_cost: false,
+            cost_rates: Vec::new(),
             show_routed_cost: false,
             show_daily_cost: false,
             show_weekly_cost: false,
@@ -991,6 +1016,7 @@ pub fn check_value(key: &str, value: &Value) -> Option<String> {
         | "display.authUserLength"
         | "display.environmentThreshold"
         | "display.externalUsageFreshnessMs" => check_non_neg_int(key, value),
+        "display.costRates" => check_cost_rates(key, value),
         "display.addedDirsLayout" => check_enum(key, value, &["inline", "line"]),
         "display.contextValue" => {
             check_enum(key, value, &["percent", "tokens", "remaining", "both"])
@@ -1157,4 +1183,39 @@ fn check_string_max(key: &str, value: &Value, max_chars: usize) -> Option<String
     };
     (s.chars().count() > max_chars)
         .then(|| format!("{key}: text exceeds maximum length of {max_chars} characters"))
+}
+
+fn check_cost_rates(key: &str, value: &Value) -> Option<String> {
+    let Some(items) = value.as_array() else {
+        return Some(format!("{key}: expected an array of model rate objects"));
+    };
+    let mut seen = HashSet::new();
+    for item in items {
+        let rate = match CostRate::deserialize(item) {
+            Ok(rate) => rate,
+            Err(err) => return Some(format!("{key}: invalid rate entry {item}: {err}")),
+        };
+        let id = normalize_model_id(&rate.model);
+        if id.is_empty() || rate.model.chars().count() > 80 {
+            return Some(format!("{key}: model name must have 1 to 80 characters"));
+        }
+        if [
+            rate.input,
+            rate.cache_read,
+            rate.output,
+            rate.cache_creation,
+        ]
+        .iter()
+        .any(|price| *price < 0.0)
+        {
+            return Some(format!("{key}: rates for {:?} must be >= 0", rate.model));
+        }
+        if !seen.insert(id) {
+            return Some(format!(
+                "{key}: model {:?} is listed more than once",
+                rate.model
+            ));
+        }
+    }
+    None
 }
