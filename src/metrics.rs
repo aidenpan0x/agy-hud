@@ -1,14 +1,16 @@
 use crate::config::{CostRate, DisplayConfig, WeeklyCostPeriod, normalize_model_id};
+use crate::probes::run_command_with_timeout;
 use crate::sanitize::{sanitize_display_text, truncate_graphemes};
 use crate::stdin::is_routed_cloud_model;
 use crate::types::{AuthInfo, CostTotals, ScopedUsageWindow, StdinData, TranscriptData, UsageData};
-use chrono::{Datelike, Local, TimeZone, Weekday};
+use chrono::{Datelike, Local, TimeZone, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -698,7 +700,9 @@ pub fn resolve_auth_info(stdin: &StdinData, home_dir: Option<&Path>) -> Option<A
     }
 
     if email.is_some() {
+        let gcp_label = home_dir.and_then(read_agy_gcp_label);
         return Some(AuthInfo {
+            user_label: gcp_label,
             email,
             ..Default::default()
         });
@@ -746,21 +750,35 @@ pub fn format_auth_segment(auth: Option<&AuthInfo>, display: &DisplayConfig) -> 
         parts.push(plan.clone());
     }
     if display.show_auth_user {
-        let raw_user = if display.auth_user_full_email {
-            info.email.as_deref().or(info.user_label.as_deref())
+        let email_part = if display.auth_user_full_email {
+            info.email.as_deref()
         } else {
-            info.email
-                .as_deref()
-                .and_then(|e| e.split('@').next())
-                .or(info.user_label.as_deref())
+            info.email.as_deref().and_then(|e| e.split('@').next())
         };
-        if let Some(u) = raw_user
-            && !u.is_empty()
-        {
+
+        if let Some(e) = email_part.filter(|s| !s.is_empty()) {
+            let formatted_email = if display.auth_user_length == 0 {
+                e.to_owned()
+            } else {
+                truncate_graphemes(e, display.auth_user_length, "…")
+            };
+            parts.push(formatted_email);
+
+            if let Some(gcp) = info.user_label.as_deref().filter(|u| {
+                u.starts_with("Org:") || u.starts_with("Project:") || u.starts_with("gcp:")
+            }) {
+                let formatted_gcp = if display.auth_user_length == 0 {
+                    gcp.to_owned()
+                } else {
+                    truncate_graphemes(gcp, display.auth_user_length.max(80), "…")
+                };
+                parts.push(formatted_gcp);
+            }
+        } else if let Some(u) = info.user_label.as_deref().filter(|s| !s.is_empty()) {
             let formatted = if display.auth_user_length == 0 {
                 u.to_owned()
-            } else if u.starts_with("gcp:") {
-                truncate_graphemes(u, display.auth_user_length.max(40), "…")
+            } else if u.starts_with("Org:") || u.starts_with("Project:") || u.starts_with("gcp:") {
+                truncate_graphemes(u, display.auth_user_length.max(80), "…")
             } else {
                 truncate_graphemes(u, display.auth_user_length, "…")
             };
@@ -770,26 +788,645 @@ pub fn format_auth_segment(auth: Option<&AuthInfo>, display: &DisplayConfig) -> 
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn read_agy_gcp_label(home_dir: &Path) -> Option<String> {
-    let settings_path = home_dir
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("settings.json");
-    let raw = fs::read_to_string(settings_path).ok()?;
-    let val = serde_json::from_str::<Value>(&raw).ok()?;
-    let gcp = val.get("gcp")?.as_object()?;
-    let project = gcp
-        .get("project")
-        .and_then(Value::as_str)
-        .map(|s| sanitize_display_text(s).trim().to_owned())
-        .filter(|s| !s.is_empty())?;
-    let loc = gcp
-        .get("location")
-        .and_then(Value::as_str)
-        .map(|s| sanitize_display_text(s).trim().to_owned())
-        .filter(|s| !s.is_empty());
-    match loc {
-        Some(l) => Some(format!("gcp:{project} ({l})")),
-        None => Some(format!("gcp:{project}")),
+const GCP_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const GCP_CACHE_RETRY_MS: i64 = 30 * 1000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GcpProjectsCacheFile {
+    #[serde(default)]
+    projects: BTreeMap<String, GcpCachedProject>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GcpCachedProject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org_name: Option<String>,
+    #[serde(default)]
+    updated_at_ms: i64,
+}
+
+#[derive(Debug, Default)]
+struct AgyStoredTokenMeta {
+    project_id: Option<String>,
+    region: Option<String>,
+    org_name: Option<String>,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+}
+
+impl AgyStoredTokenMeta {
+    fn merge_missing(&mut self, other: Self) {
+        if self.project_id.is_none() {
+            self.project_id = other.project_id;
+        }
+        if self.region.is_none() {
+            self.region = other.region;
+        }
+        if self.org_name.is_none() {
+            self.org_name = other.org_name;
+        }
+        if self.access_token.is_none() {
+            self.access_token = other.access_token;
+        }
+        if self.refresh_token.is_none() {
+            self.refresh_token = other.refresh_token;
+        }
+        if self.client_id.is_none() {
+            self.client_id = other.client_id;
+        }
+        if self.client_secret.is_none() {
+            self.client_secret = other.client_secret;
+        }
     }
+}
+
+fn clean_nonempty(raw: Option<&str>) -> Option<String> {
+    raw.map(sanitize_display_text)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_agy_gcp_label(home_dir: &Path) -> Option<String> {
+    let cli_dir = home_dir.join(".gemini").join("antigravity-cli");
+    let settings_path = cli_dir.join("settings.json");
+
+    let mut project: Option<String> = None;
+    let mut loc: Option<String> = None;
+    let mut display_name: Option<String> = None;
+    let mut org_name: Option<String> = None;
+
+    if let Ok(raw) = fs::read_to_string(&settings_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(gcp) = val.get("gcp").and_then(Value::as_object)
+    {
+        project = clean_nonempty(gcp.get("project").and_then(Value::as_str));
+        loc = clean_nonempty(gcp.get("location").and_then(Value::as_str));
+        display_name = clean_nonempty(
+            gcp.get("projectName")
+                .or_else(|| gcp.get("displayName"))
+                .and_then(Value::as_str),
+        );
+        org_name = clean_nonempty(
+            gcp.get("organization")
+                .or_else(|| gcp.get("org"))
+                .and_then(Value::as_str),
+        );
+    }
+
+    let file_token_meta = read_agy_file_token_meta(&cli_dir, home_dir);
+    if project.is_none() {
+        project = file_token_meta.project_id.clone();
+    }
+    if loc.is_none() {
+        loc = file_token_meta.region.clone();
+    }
+    if org_name.is_none() {
+        org_name = file_token_meta.org_name.clone();
+    }
+
+    if project.is_none() || loc.is_none() {
+        let (log_proj, log_loc) = read_agy_cli_log_gcp(&cli_dir.join("cli.log"));
+        if project.is_none() {
+            project = log_proj;
+        }
+        if loc.is_none() {
+            loc = log_loc;
+        }
+    }
+
+    let project_id = project?;
+    let cache_path = cli_dir.join("agy-hud-data").join("gcp-projects-cache.json");
+    let now_ms = Utc::now().timestamp_millis();
+
+    let mut cache_file = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<GcpProjectsCacheFile>(&s).ok())
+        .unwrap_or_default();
+
+    let mut needs_live_fetch = true;
+    if let Some(cached) = cache_file.projects.get(&project_id) {
+        if display_name.is_none() {
+            display_name = clean_nonempty(cached.display_name.as_deref()).filter(|d| {
+                !(project_id.starts_with("open-ai-") && d.eq_ignore_ascii_case(&project_id))
+            });
+        }
+        if org_name.is_none() {
+            org_name = clean_nonempty(cached.org_name.as_deref());
+        }
+        let age_ms = now_ms.saturating_sub(cached.updated_at_ms);
+        let ttl = if display_name.is_some() && org_name.is_some() {
+            GCP_CACHE_TTL_MS
+        } else {
+            GCP_CACHE_RETRY_MS
+        };
+        if age_ms >= 0 && age_ms < ttl {
+            needs_live_fetch = false;
+        }
+    }
+
+    if (display_name.is_none() || org_name.is_none())
+        && needs_live_fetch
+        && is_real_user_home(home_dir)
+    {
+        let mut meta = file_token_meta;
+        if let Some(kc_meta) = read_macos_keychain_token_meta() {
+            meta.merge_missing(kc_meta);
+        }
+        if org_name.is_none() {
+            org_name = meta.org_name;
+        }
+        if let Some(token) = meta.access_token.as_deref() {
+            let (mut fetched_name, mut fetched_org) = fetch_crm_project_and_org(&project_id, token);
+            if fetched_name.is_none()
+                && fetched_org.is_none()
+                && let Some(rt) = meta.refresh_token.as_deref()
+                && let Some(fresh_token) = refresh_google_access_token(
+                    rt,
+                    meta.client_id.as_deref(),
+                    meta.client_secret.as_deref(),
+                )
+            {
+                (fetched_name, fetched_org) = fetch_crm_project_and_org(&project_id, &fresh_token);
+            }
+            if display_name.is_none() {
+                display_name = fetched_name;
+            }
+            if org_name.is_none() {
+                org_name = fetched_org;
+            }
+        } else if let Some(rt) = meta.refresh_token.as_deref()
+            && let Some(fresh_token) = refresh_google_access_token(
+                rt,
+                meta.client_id.as_deref(),
+                meta.client_secret.as_deref(),
+            )
+        {
+            let (fetched_name, fetched_org) = fetch_crm_project_and_org(&project_id, &fresh_token);
+            if display_name.is_none() {
+                display_name = fetched_name;
+            }
+            if org_name.is_none() {
+                org_name = fetched_org;
+            }
+        }
+        cache_file.projects.insert(
+            project_id.clone(),
+            GcpCachedProject {
+                display_name: display_name.clone(),
+                org_name: org_name.clone(),
+                updated_at_ms: now_ms,
+            },
+        );
+        if let Some(parent) = cache_path.parent()
+            && fs::create_dir_all(parent).is_ok()
+            && let Ok(serialized) = serde_json::to_string_pretty(&cache_file)
+        {
+            let _ = fs::write(&cache_path, serialized);
+        }
+    }
+
+    let proj_display = display_name.unwrap_or(project_id);
+    let proj_label = match loc {
+        Some(l) => format!("Project:{proj_display} ({l})"),
+        None => format!("Project:{proj_display}"),
+    };
+
+    match org_name {
+        Some(org) => Some(format!("Org:{org} · {proj_label}")),
+        None => Some(proj_label),
+    }
+}
+
+fn is_real_user_home(home_dir: &Path) -> bool {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .is_some_and(|h| Path::new(h.trim()) == home_dir)
+}
+
+fn decode_base64_std(input: &str) -> Option<String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut lut = [255u8; 256];
+    for (idx, &b) in TABLE.iter().enumerate() {
+        lut[b as usize] = idx as u8;
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = lut[b as usize];
+        if val == 255 {
+            return None;
+        }
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_stored_token_json(raw: &str) -> Option<AgyStoredTokenMeta> {
+    let trimmed = raw.trim();
+    let decoded_storage: Option<String> = trimmed
+        .strip_prefix("go-keyring-base64:")
+        .and_then(decode_base64_std);
+    let json_str = decoded_storage.as_deref().unwrap_or(trimmed);
+    let val = serde_json::from_str::<Value>(json_str.trim()).ok()?;
+    let project_id = clean_nonempty(
+        val.get("project_id")
+            .or_else(|| val.get("quota_project_id"))
+            .or_else(|| val.get("projectId"))
+            .and_then(Value::as_str),
+    );
+    let region = clean_nonempty(
+        val.get("region")
+            .or_else(|| val.get("location"))
+            .and_then(Value::as_str),
+    );
+    let org_name = clean_nonempty(
+        val.get("organization_name")
+            .or_else(|| val.get("organizationName"))
+            .and_then(Value::as_str),
+    );
+    let access_token = val
+        .get("token")
+        .and_then(|t| t.get("access_token"))
+        .or_else(|| val.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let refresh_token = val
+        .get("token")
+        .and_then(|t| t.get("refresh_token"))
+        .or_else(|| val.get("refresh_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let client_id = val
+        .get("token")
+        .and_then(|t| t.get("client_id"))
+        .or_else(|| val.get("client_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let client_secret = val
+        .get("token")
+        .and_then(|t| t.get("client_secret"))
+        .or_else(|| val.get("client_secret"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some(AgyStoredTokenMeta {
+        project_id,
+        region,
+        org_name,
+        access_token,
+        refresh_token,
+        client_id,
+        client_secret,
+    })
+}
+
+fn read_agy_file_token_meta(cli_dir: &Path, home_dir: &Path) -> AgyStoredTokenMeta {
+    let candidates = [
+        cli_dir.join("antigravity-oauth-token-unified"),
+        cli_dir.join("antigravity-oauth-token"),
+        home_dir
+            .join(".gemini")
+            .join("jetski-standalone-oauth-token"),
+    ];
+    let mut merged = AgyStoredTokenMeta::default();
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Some(meta) = parse_stored_token_json(&raw)
+        {
+            merged.merge_missing(meta);
+        }
+    }
+    merged
+}
+
+fn read_macos_keychain_token_meta() -> Option<AgyStoredTokenMeta> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let lookups = [
+        ("gemini", "antigravity-unified"),
+        ("gemini", "business"),
+        ("gemini", "consumer"),
+        ("antigravity-oauth-token-unified", "gemini"),
+        ("antigravity-oauth-token", "gemini"),
+        ("antigravity-oauth-token-unified-session", "gemini"),
+        ("antigravity-oauth-token", "antigravity-unified"),
+        ("antigravity-oauth-token-unified", "antigravity-unified"),
+    ];
+    let mut merged = AgyStoredTokenMeta::default();
+    let mut found_any = false;
+    for (service, account) in lookups {
+        let mut cmd = Command::new("/usr/bin/security");
+        cmd.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
+        if let Some(out) = run_command_with_timeout(&mut cmd, Duration::from_millis(800))
+            && out.status.success()
+            && let Ok(raw) = String::from_utf8(out.stdout)
+            && let Some(meta) = parse_stored_token_json(&raw)
+        {
+            found_any = true;
+            merged.merge_missing(meta);
+            if merged.access_token.is_some() && merged.org_name.is_some() {
+                break;
+            }
+        }
+    }
+    found_any.then_some(merged)
+}
+
+fn read_agy_cli_log_gcp(log_path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(raw) = fs::read_to_string(log_path) else {
+        return (None, None);
+    };
+    let mut project = None;
+    let mut loc = None;
+    for line in raw.lines().rev() {
+        if project.is_none()
+            && let Some(idx) = line.find("quotaProject=")
+        {
+            let rest = &line[idx + "quotaProject=".len()..];
+            let token = rest
+                .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                .next();
+            project = clean_nonempty(token);
+        }
+        if loc.is_none()
+            && let Some(p_idx) = line.find("/projects/")
+        {
+            let after_proj = &line[p_idx + "/projects/".len()..];
+            if let Some(l_idx) = after_proj.find("/locations/") {
+                let after_loc = &after_proj[l_idx + "/locations/".len()..];
+                let loc_tok = after_loc
+                    .split(|c: char| c == ':' || c == '/' || c == '?' || c.is_whitespace())
+                    .next();
+                loc = clean_nonempty(loc_tok);
+            }
+        }
+        if project.is_some() && loc.is_some() {
+            break;
+        }
+    }
+    (project, loc)
+}
+
+pub fn parse_crm_project_response(
+    raw: &str,
+    target_project_id: &str,
+) -> (Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (None, None);
+    };
+    if val.get("error").is_some() {
+        return (None, None);
+    }
+    if let Some(projects) = val.get("projects").and_then(Value::as_array) {
+        let is_active = |p: &&Value| -> bool {
+            p.get("state")
+                .or_else(|| p.get("lifecycleState"))
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.eq_ignore_ascii_case("ACTIVE"))
+        };
+        let is_shadow = target_project_id.starts_with("open-ai-");
+        let exact = projects.iter().filter(is_active).find(|p| {
+            p.get("projectId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(target_project_id))
+        });
+        let shadow_user_proj = is_shadow
+            .then(|| {
+                let non_shadow: Vec<&Value> = projects
+                    .iter()
+                    .filter(is_active)
+                    .filter(|p| {
+                        p.get("projectId")
+                            .and_then(Value::as_str)
+                            .is_none_or(|id| !id.starts_with("open-ai-"))
+                    })
+                    .collect();
+                non_shadow
+                    .iter()
+                    .copied()
+                    .find(|p| {
+                        let id = p.get("projectId").and_then(Value::as_str).unwrap_or("");
+                        let disp = p
+                            .get("displayName")
+                            .or_else(|| p.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let has_agy = id.to_ascii_lowercase().contains("antigravity")
+                            || disp.to_ascii_lowercase().contains("antigravity");
+                        let is_env_suffix = id.ends_with("-staging")
+                            || id.ends_with("-dev")
+                            || id.ends_with("-test");
+                        has_agy && !is_env_suffix
+                    })
+                    .or_else(|| {
+                        non_shadow.iter().copied().find(|p| {
+                            let id = p.get("projectId").and_then(Value::as_str).unwrap_or("");
+                            let disp = p
+                                .get("displayName")
+                                .or_else(|| p.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            id.to_ascii_lowercase().contains("antigravity")
+                                || disp.to_ascii_lowercase().contains("antigravity")
+                        })
+                    })
+                    .or_else(|| non_shadow.first().copied())
+            })
+            .flatten();
+        let matched = if is_shadow {
+            shadow_user_proj.or(exact)
+        } else {
+            exact
+        };
+        let Some(proj) = matched else {
+            return (None, None);
+        };
+        let display =
+            clean_nonempty(proj.get("displayName").and_then(Value::as_str)).or_else(|| {
+                proj.get("name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.starts_with("projects/"))
+                    .and_then(|n| clean_nonempty(Some(n)))
+            });
+        let parent = extract_crm_parent(proj.get("parent"));
+        return (display, parent);
+    }
+    if let Some(id) = val.get("projectId").and_then(Value::as_str)
+        && !id.eq_ignore_ascii_case(target_project_id)
+    {
+        return (None, None);
+    }
+    let display = clean_nonempty(val.get("displayName").and_then(Value::as_str)).or_else(|| {
+        val.get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.starts_with("projects/"))
+            .and_then(|n| clean_nonempty(Some(n)))
+    });
+    let parent = extract_crm_parent(val.get("parent"));
+    (display, parent)
+}
+
+fn extract_crm_parent(parent_val: Option<&Value>) -> Option<String> {
+    let v = parent_val?;
+    if let Some(s) = v.as_str() {
+        return clean_nonempty(Some(s));
+    }
+    let obj = v.as_object()?;
+    let ptype = clean_nonempty(obj.get("type").and_then(Value::as_str))?;
+    let pid = clean_nonempty(obj.get("id").and_then(Value::as_str))?;
+    match ptype.as_str() {
+        "organization" | "organizations" => Some(format!("organizations/{pid}")),
+        "folder" | "folders" => Some(format!("folders/{pid}")),
+        _ => None,
+    }
+}
+
+pub fn parse_crm_org_response(raw: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    if let Some(orgs) = val.get("organizations").and_then(Value::as_array)
+        && let Some(first) = orgs.first()
+    {
+        return clean_nonempty(first.get("displayName").and_then(Value::as_str));
+    }
+    clean_nonempty(val.get("displayName").and_then(Value::as_str))
+}
+
+fn refresh_google_access_token(
+    refresh_token: &str,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> Option<String> {
+    let cid = client_id
+        .map(str::to_owned)
+        .or_else(|| std::env::var("AGY_OAUTH_CLIENT_ID").ok())?;
+    let csec = client_secret
+        .map(str::to_owned)
+        .or_else(|| std::env::var("AGY_OAUTH_CLIENT_SECRET").ok())?;
+    let form_rt = format!("refresh_token={refresh_token}");
+    let form_client_id = format!("client_id={cid}");
+    let form_secret = format!("client_secret={csec}");
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--max-time",
+        "1.5",
+        "-X",
+        "POST",
+        "https://oauth2.googleapis.com/token",
+        "--data-urlencode",
+        &form_client_id,
+        "--data-urlencode",
+        &form_secret,
+        "--data-urlencode",
+        &form_rt,
+        "--data-urlencode",
+        "grant_type=refresh_token",
+    ]);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_millis(1600))?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8(out.stdout).ok()?;
+    let val = serde_json::from_str::<Value>(&body).ok()?;
+    val.get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn curl_crm_get(url: &str, access_token: &str) -> Option<String> {
+    let auth_header = format!("Authorization: Bearer {access_token}");
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "--max-time", "1.5", "-H", &auth_header, url]);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_millis(1600))?;
+    if !out.status.success() {
+        return None;
+    }
+    let body = String::from_utf8(out.stdout).ok()?;
+    let val = serde_json::from_str::<Value>(&body).ok()?;
+    if val.get("error").is_some() {
+        return None;
+    }
+    Some(body)
+}
+
+fn fetch_crm_project_and_org(
+    project_id: &str,
+    access_token: &str,
+) -> (Option<String>, Option<String>) {
+    let search_url = "https://cloudresourcemanager.googleapis.com/v3/projects:search?pageSize=100";
+    let (mut display_name, mut parent) = curl_crm_get(search_url, access_token)
+        .map(|body| parse_crm_project_response(&body, project_id))
+        .unwrap_or((None, None));
+
+    if display_name.is_none() && !project_id.starts_with("open-ai-") {
+        let direct_url =
+            format!("https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}");
+        if let Some(body) = curl_crm_get(&direct_url, access_token) {
+            let (d, p) = parse_crm_project_response(&body, project_id);
+            display_name = d;
+            if parent.is_none() {
+                parent = p;
+            }
+        }
+    }
+
+    let mut org_name = None;
+    let mut current_parent = parent;
+    for _ in 0..4 {
+        let Some(p) = current_parent.as_deref() else {
+            break;
+        };
+        if p.starts_with("organizations/") {
+            let org_url = format!("https://cloudresourcemanager.googleapis.com/v3/{p}");
+            if let Some(body) = curl_crm_get(&org_url, access_token) {
+                org_name = parse_crm_org_response(&body);
+            }
+            break;
+        } else if p.starts_with("folders/") {
+            let folder_url = format!("https://cloudresourcemanager.googleapis.com/v3/{p}");
+            if let Some(body) = curl_crm_get(&folder_url, access_token)
+                && let Ok(val) = serde_json::from_str::<Value>(&body)
+            {
+                current_parent = clean_nonempty(val.get("parent").and_then(Value::as_str));
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if org_name.is_none() {
+        let org_search_url = "https://cloudresourcemanager.googleapis.com/v3/organizations:search";
+        if let Some(body) = curl_crm_get(org_search_url, access_token) {
+            org_name = parse_crm_org_response(&body);
+        }
+    }
+
+    (display_name, org_name)
 }

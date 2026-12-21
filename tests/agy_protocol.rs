@@ -1,7 +1,10 @@
 use agy_hud::ansi::strip_ansi;
 use agy_hud::build_render_context;
 use agy_hud::config::{ContextValueMode, HudConfig, WeeklyCostPeriod};
-use agy_hud::metrics::get_cost_totals;
+use agy_hud::metrics::{
+    format_auth_segment, get_cost_totals, parse_crm_org_response, parse_crm_project_response,
+    resolve_auth_info,
+};
 use agy_hud::probes::{count_configs, run_extra_cmd};
 use agy_hud::render::render_hud;
 use agy_hud::stdin::get_usage_from_stdin;
@@ -521,4 +524,201 @@ fn agy_cli_transcript_path_fallback_and_native_telemetry_fields() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_auth_renders_email_and_gcp_org_project_together() {
+    let root = unique_temp_dir("agy_auth_org_proj");
+    let home = root.join("home");
+    let cli_cfg_dir = home.join(".gemini").join("antigravity-cli");
+    let data_dir = cli_cfg_dir.join("agy-hud-data");
+    let _ = fs::create_dir_all(&data_dir);
+
+    let _ = fs::write(
+        cli_cfg_dir.join("settings.json"),
+        r#"{
+            "gcp": { "project": "antigravity-teamgroup-org", "location": "us" }
+        }"#,
+    );
+    let _ = fs::write(
+        data_dir.join("gcp-projects-cache.json"),
+        r#"{
+            "projects": {
+                "antigravity-teamgroup-org": {
+                    "display_name": "Antigravity-TeamGroup",
+                    "org_name": "blazetec.org",
+                    "updated_at_ms": 1797854468000
+                }
+            }
+        }"#,
+    );
+
+    let stdin_json = serde_json::json!({
+        "product": "antigravity",
+        "plan_tier": "Gemini Enterprise Plus",
+        "email": "ai_google@blazetec.org",
+        "model": {
+            "id": "Gemini Argon (Medium)",
+            "display_name": "Gemini Argon (Medium)",
+            "effort": "medium"
+        }
+    });
+    let stdin: StdinData = serde_json::from_value(stdin_json).unwrap_or_default();
+
+    let mut cfg = HudConfig::default();
+    cfg.display.show_auth = true;
+    cfg.display.show_auth_user = true;
+    cfg.display.auth_user_full_email = true;
+    cfg.display.auth_user_length = 0;
+
+    let now_ms = 1_797_854_468_930i64;
+    let ctx = build_render_context(stdin, cfg, Some(&data_dir), Some(&home), None, now_ms);
+    let lines = render_hud(&ctx, Some(200), now_ms);
+    let rendered = lines
+        .iter()
+        .map(|l| strip_ansi(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        rendered.contains(
+            "Gemini Enterprise Plus · ai_google@blazetec.org · Org:blazetec.org · Project:Antigravity-TeamGroup (us)"
+        ),
+        "must render plan tier, full email, Org:org, and Project:project (location) together:\n{rendered}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_auth_resolves_org_from_stored_token_and_cli_log_fallback() {
+    let root = unique_temp_dir("agy_auth_token_log");
+    let home = root.join("home");
+    let cli_cfg_dir = home.join(".gemini").join("antigravity-cli");
+    let _ = fs::create_dir_all(&cli_cfg_dir);
+
+    let _ = fs::write(
+        cli_cfg_dir.join("cli.log"),
+        "I1221 19:46:22.302179 325 server_oauth.go:385] applyAuthResult: email=ai_google@blazetec.org, authMethod=gcp, quotaProject=antigravity-teamgroup-org\n",
+    );
+    let _ = fs::write(
+        cli_cfg_dir.join("antigravity-oauth-token-unified"),
+        "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJ5YTI5LmRlbW8ifX0=\n",
+    );
+    let _ = fs::write(
+        cli_cfg_dir.join("antigravity-oauth-token"),
+        "go-keyring-base64:eyJhdXRoX21ldGhvZCI6ImdjcCIsInByb2plY3RfaWQiOiJhbnRpZ3Jhdml0eS10ZWFtZ3JvdXAtb3JnIiwicmVnaW9uIjoidXMiLCJvcmdhbml6YXRpb25fbmFtZSI6ImJsYXpldGVjLm9yZyJ9\n",
+    );
+
+    let stdin_json = serde_json::json!({
+        "product": "antigravity",
+        "plan_tier": "Gemini Enterprise Plus",
+        "email": "ai_google@blazetec.org"
+    });
+    let stdin: StdinData = serde_json::from_value(stdin_json).unwrap_or_default();
+
+    let mut cfg = HudConfig::default();
+    cfg.display.show_auth = true;
+    cfg.display.show_auth_user = true;
+    cfg.display.auth_user_full_email = true;
+    cfg.display.auth_user_length = 0;
+
+    let auth = resolve_auth_info(&stdin, Some(&home));
+    let formatted = format_auth_segment(auth.as_ref(), &cfg.display);
+    assert_eq!(
+        formatted.as_deref(),
+        Some(
+            "Gemini Enterprise Plus · ai_google@blazetec.org · Org:blazetec.org · Project:antigravity-teamgroup-org (us)"
+        )
+    );
+
+    let mut stdin_no_tier = stdin.clone();
+    stdin_no_tier.plan_tier = None;
+    let auth_no_tier = resolve_auth_info(&stdin_no_tier, Some(&home));
+    let formatted_no_tier = format_auth_segment(auth_no_tier.as_ref(), &cfg.display);
+    assert_eq!(
+        formatted_no_tier.as_deref(),
+        Some("ai_google@blazetec.org · Org:blazetec.org · Project:antigravity-teamgroup-org (us)")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn crm_project_and_org_parsers_match_exact_project_id_and_org_display_name() {
+    let crm_search_body = r#"{
+        "projects": [
+            {
+                "name": "projects/999999",
+                "projectId": "open-ai-adt-gem3-flash-0011",
+                "state": "ACTIVE",
+                "displayName": "open-ai-adt-gem3-flash-0011"
+            },
+            {
+                "name": "projects/760278136784",
+                "parent": "organizations/888",
+                "projectId": "antigravity-teamgroup",
+                "state": "DELETE_REQUESTED",
+                "displayName": "Antigravity-TeamGroup-Deleted"
+            },
+            {
+                "name": "projects/111",
+                "parent": "organizations/999",
+                "projectId": "antigravity-teamgroup-org-staging",
+                "state": "ACTIVE",
+                "displayName": "Wrong Staging Project"
+            },
+            {
+                "name": "projects/222",
+                "parent": "organizations/888",
+                "projectId": "antigravity-teamgroup-org",
+                "state": "ACTIVE",
+                "displayName": "Antigravity-TeamGroup"
+            }
+        ]
+    }"#;
+
+    let (disp, parent) = parse_crm_project_response(crm_search_body, "antigravity-teamgroup-org");
+    assert_eq!(disp.as_deref(), Some("Antigravity-TeamGroup"));
+    assert_eq!(parent.as_deref(), Some("organizations/888"));
+
+    let (miss_disp, miss_parent) =
+        parse_crm_project_response(crm_search_body, "nonexistent-project-id");
+    assert_eq!(
+        miss_disp, None,
+        "must not pick an unrelated prefix-matched project from search results"
+    );
+    assert_eq!(miss_parent, None);
+
+    let (shadow_disp, shadow_parent) =
+        parse_crm_project_response(crm_search_body, "open-ai-adt-gem3-flash-0011");
+    assert_eq!(
+        shadow_disp.as_deref(),
+        Some("Antigravity-TeamGroup"),
+        "Google-managed shadow project open-ai-adt-* should resolve to user's Antigravity GCP project"
+    );
+    assert_eq!(shadow_parent.as_deref(), Some("organizations/888"));
+
+    let crm_org_body = r#"{
+        "name": "organizations/888",
+        "displayName": "blazetec.org"
+    }"#;
+    assert_eq!(
+        parse_crm_org_response(crm_org_body).as_deref(),
+        Some("blazetec.org")
+    );
+
+    let crm_v1_body = r#"{
+        "projectNumber": "222",
+        "projectId": "antigravity-teamgroup-org",
+        "lifecycleState": "ACTIVE",
+        "name": "Antigravity-TeamGroup",
+        "parent": {
+            "type": "organization",
+            "id": "888"
+        }
+    }"#;
+    let (v1_disp, v1_parent) = parse_crm_project_response(crm_v1_body, "antigravity-teamgroup-org");
+    assert_eq!(v1_disp.as_deref(), Some("Antigravity-TeamGroup"));
+    assert_eq!(v1_parent.as_deref(), Some("organizations/888"));
 }
