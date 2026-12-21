@@ -118,6 +118,15 @@ fn default_expanded_two_line_view() {
         !l1.contains("Weekly"),
         "40% Weekly below 80% threshold should stay hidden: {l1}"
     );
+
+    let mut protected_ctx = base_ctx();
+    protected_ctx.config.git_status.protected_branches = vec!["main".to_owned()];
+    let protected_lines = render_hud(&protected_ctx, Some(120), FIXED_NOW_MS);
+    let protected_l0 = strip_ansi(&protected_lines[0]);
+    assert!(
+        protected_l0.contains("git:(main*)") && !protected_l0.contains('🚨'),
+        "protected branch must render without 🚨 symbols: {protected_l0}"
+    );
 }
 
 #[test]

@@ -97,7 +97,7 @@ pub const SCHEMA_ENTRIES: &[SchemaEntry] = &[
     SchemaEntry {
         key: "gitStatus.protectedBranches",
         value_type: "string[]",
-        description: "Branch names to flag as 🚨branch🚨 in critical color",
+        description: "Branch names to highlight in critical color",
         free_text: true,
     },
     SchemaEntry {

@@ -539,7 +539,7 @@ fn render_vcs_block(ctx: &RenderContext, st: &GitStatus) -> Option<String> {
 
     let linked_branch = safe_hyperlink(st.branch_url.as_deref(), &clean_branch);
     let mut body = if is_protected {
-        paint(&colors.critical, &format!("🚨{linked_branch}🚨"))
+        paint(&colors.critical, &linked_branch)
     } else {
         paint(&colors.git_branch, &linked_branch)
     };
