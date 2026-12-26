@@ -589,7 +589,11 @@ pub fn render_cache_hit_rate_element(ctx: &RenderContext) -> Option<RenderedElem
                 .unwrap_or(0)
                 .saturating_add(cur.cache_creation_input_tokens.unwrap_or(0))
                 .saturating_add(cr);
-            (denom > 0 && cr > 0).then(|| cr as f64 / denom as f64)
+            if denom > 0 && cr > 0 {
+                Some(cr as f64 / denom as f64)
+            } else {
+                None
+            }
         })
         .or(ctx.transcript.derived_cache_hit_ratio)?;
 

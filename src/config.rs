@@ -15,16 +15,11 @@ pub enum LineLayout {
     Compact,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PathLevels {
     Count(usize),
+    #[default]
     Full,
-}
-
-impl Default for PathLevels {
-    fn default() -> Self {
-        Self::Count(1)
-    }
 }
 
 impl Serialize for PathLevels {
@@ -660,7 +655,7 @@ impl Default for HudConfig {
             language: Language::En,
             line_layout: LineLayout::Expanded,
             show_separators: false,
-            path_levels: PathLevels::Count(1),
+            path_levels: PathLevels::Full,
             max_width: None,
             force_max_width: false,
             element_order: default_element_order(),

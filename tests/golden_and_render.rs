@@ -1,7 +1,7 @@
 use agy_hud::ansi::{strip_ansi, visible_width};
 use agy_hud::config::{
     ContextValueMode, CustomLinePosition, FirstLineSegment, HudConfig, HudElement, LineLayout,
-    TimeFormatMode, load_config_files,
+    PathLevels, TimeFormatMode, load_config_files,
 };
 use agy_hud::i18n::Language;
 use agy_hud::render::render_hud;
@@ -101,10 +101,9 @@ fn default_expanded_two_line_view() {
         l0.contains("[Gemini 4 Carbon]"),
         "missing model badge in {l0}"
     );
-    assert!(l0.contains("agy-hud"), "missing project name in {l0}");
     assert!(
-        l0.contains("git:(main*)"),
-        "missing dirty git branch in {l0}"
+        l0.contains("/Users/dev/agy-hud git:(main*)"),
+        "default view should render full project path before git branch in {l0}"
     );
     assert!(l1.contains("Context"), "missing Context bar in {l1}");
     assert!(l1.contains("42%"), "missing 42% context in {l1}");
@@ -127,6 +126,12 @@ fn default_expanded_two_line_view() {
         protected_l0.contains("git:(main*)") && !protected_l0.contains('🚨'),
         "protected branch must render without 🚨 symbols: {protected_l0}"
     );
+
+    let mut short_path_ctx = base_ctx();
+    short_path_ctx.config.path_levels = PathLevels::Count(1);
+    let short_lines = render_hud(&short_path_ctx, Some(120), FIXED_NOW_MS);
+    let short_l0 = strip_ansi(&short_lines[0]);
+    assert_eq!(short_l0, "[Gemini 4 Carbon] agy-hud git:(main*)");
 }
 
 #[test]
